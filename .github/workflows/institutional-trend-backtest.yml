@@ -1,0 +1,41 @@
+name: Institutional trend pilot backtest
+
+on:
+  push:
+    branches:
+      - improve-data-quality-phase1
+    paths:
+      - "scripts/backtest_institutional_trend.py"
+      - "tests/test_institutional_trend_backtest.py"
+      - ".github/workflows/institutional-trend-backtest.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pilot-backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: "pip"
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+      - name: Run point-in-time pilot backtest
+        run: python scripts/backtest_institutional_trend.py
+      - name: Upload backtest outputs
+        uses: actions/upload-artifact@v4
+        with:
+          name: institutional-trend-pilot-backtest
+          path: |
+            institutional_trend_backtest_detail.csv
+            institutional_trend_backtest_summary.csv
+          if-no-files-found: error
