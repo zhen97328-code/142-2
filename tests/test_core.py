@@ -81,7 +81,7 @@ class ScanDiagnosticsTests(unittest.TestCase):
         self.assertEqual(len(result), 1)
         self.assertEqual(
             result.attrs["scan_stats"],
-            {"requested": 3, "qualified": 1, "excluded": 1, "errors": 1},
+            {"requested": 3, "qualified": 1, "excluded": 1, "errors": 1, "quality_warnings": 0},
         )
 
 
