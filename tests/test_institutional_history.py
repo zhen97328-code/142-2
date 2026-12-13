@@ -134,6 +134,25 @@ class HistoricalInstitutionalTests(unittest.TestCase):
         self.assertEqual(mocked.call_args.kwargs["timeout"], (8, 25))
         history.clear_history_cache()
 
+    def test_fetch_day_does_not_retry_invalid_payload(self):
+        day = date(2026, 12, 10)
+        history.clear_history_cache()
+
+        class FakeResponse:
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return {"date": "20261209", "fields": [], "data": []}
+
+        with patch.object(history.requests, "get", return_value=FakeResponse()) as mocked:
+            result = history._fetch_day("上市", day)
+
+        self.assertFalse(result["ok"])
+        self.assertIn("日期", result["error"])
+        self.assertEqual(mocked.call_count, 1)
+        history.clear_history_cache()
+
     def test_missing_stock_day_is_not_zero_and_breaks_streak(self):
         newest = date(2026, 12, 11)
         previous = newest - timedelta(days=1)
