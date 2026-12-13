@@ -9,6 +9,7 @@ import streamlit as st
 from plotly.subplots import make_subplots
 
 import core
+import institutional_history
 
 st.set_page_config(page_title="台股潛力股助手", page_icon="📈", layout="wide")
 st.title("📈 台股潛力股助手")
@@ -160,8 +161,49 @@ def render_stock(code: str, name: str | None, mult: float) -> bool:
                 "自營商": inst["dealer_net"],
                 "三大法人合計": inst["total_net"],
             }]), hide_index=True)
+            st.caption("單日資料只代表當日買賣超，不代表連續買超趨勢。")
         else:
             st.warning("法人資料目前不可用：" + "；".join(inst.get("warnings", ["沒有可驗證的資料"])))
+
+    with st.expander("法人歷史趨勢（實驗分析，不納入選股排名）"):
+        inst = core.institutional.fetch_institutional_snapshot(code)
+        trend_key = f"institutional_trend_{core.norm_code(code)}"
+        if st.button("載入近 20 個交易日法人趨勢", key=f"load_{trend_key}"):
+            if inst.get("status") == "合格":
+                with st.spinner("查詢官方歷史法人日報，首次載入可能需要一些時間…"):
+                    st.session_state[trend_key] = institutional_history.fetch_institutional_trend(
+                        code, inst["market"], days=20
+                    )
+            else:
+                st.session_state[trend_key] = {
+                    "status": "資料不足",
+                    "warnings": ["無法確認股票市場別，請先確認最新法人日報資料。"],
+                }
+        trend = st.session_state.get(trend_key)
+        if trend:
+            if trend.get("status") != "合格":
+                st.warning("歷史趨勢資料不足：" + "；".join(trend.get("warnings", [])))
+            else:
+                st.caption(
+                    f"市場：{trend.get('market')}｜最新交易日：{trend.get('latest_date')}｜"
+                    f"已取得 {trend.get('market_sessions', 0)} 個市場交易日；"
+                    f"該股有效資料 {trend.get('coverage', 0')} 筆"
+                )
+                avg_volume = float(a["latest_vol_ma20"])
+                trend_rows = []
+                for label, key in [("外資", "foreign"), ("投信", "trust"), ("自營商", "dealer"), ("三大法人", "total")]:
+                    row = {"法人": label, "連續買超交易日": trend.get(f"{key}_streak", 0)}
+                    for window in (5, 10, 20):
+                        net = trend.get(f"{key}_{window}d_net")
+                        row[f"近{window}日買賣超(股)"] = net
+                        row[f"近{window}日占均量"] = (
+                            f"{net / (avg_volume * window):.1%}"
+                            if net is not None and avg_volume > 0 else "資料不足"
+                        )
+                    trend_rows.append(row)
+                st.dataframe(pd.DataFrame(trend_rows), hide_index=True)
+                st.caption("占均量＝期間累計買賣超 ÷（近20日平均成交量 × 期間交易日數）。這是成交量正規化指標，不是報酬率。")
+                st.caption("趨勢資料目前只供觀察，尚未納入原始分數；需先完成回測再決定權重。")
 
     st.plotly_chart(
         make_chart(a, mult),
