@@ -85,6 +85,31 @@ class ScanDiagnosticsTests(unittest.TestCase):
         )
 
 
+class PriceHistoryQualityTests(unittest.TestCase):
+    def test_valid_history_returns_quality_metadata(self):
+        data = sample_prices()
+        result = core.validate_price_history(data, as_of="2026-02-20")
+        self.assertEqual(result["status"], "合格")
+        self.assertEqual(result["age_days"], 0)
+        self.assertEqual(result["valid_rows"], 30)
+
+    def test_stale_history_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "資料已過期"):
+            core.validate_price_history(sample_prices(), as_of="2026-02-20")
+
+    def test_invalid_ohlc_relationship_is_rejected(self):
+        data = sample_prices()
+        data.iloc[-1, data.columns.get_loc("High")] = 1
+        with self.assertRaisesRegex(ValueError, "OHLC"):
+            core.validate_price_history(data, as_of="2026-02-20")
+
+    def test_duplicate_dates_are_rejected(self):
+        data = sample_prices()
+        data.index = list(data.index[:-1]) + [data.index[-2]]
+        with self.assertRaisesRegex(ValueError, "日期重複"):
+            core.validate_price_history(data, as_of="2026-02-20")
+
+
 class MarketDataValidationTests(unittest.TestCase):
     class FakeResponse:
         def __init__(self, payload):
