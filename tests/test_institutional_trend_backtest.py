@@ -1,0 +1,53 @@
+"""Unit tests for the exploratory institutional trend backtest helpers."""
+import unittest
+from datetime import date
+
+import pandas as pd
+
+from scripts.backtest_institutional_trend import (
+    daily_institutional_score,
+    forward_returns,
+    technical_score,
+    trend_shadow_score,
+)
+
+
+class InstitutionalTrendBacktestTests(unittest.TestCase):
+    def test_daily_score_uses_same_single_day_thresholds(self):
+        self.assertEqual(daily_institutional_score(50000, 1_000_000), 1)
+        self.assertEqual(daily_institutional_score(500000, 1_000_000), 2)
+        self.assertEqual(daily_institutional_score(-100000, 1_000_000), -1)
+        self.assertEqual(daily_institutional_score(-10000, 1_000_000), 0)
+
+    def test_trend_shadow_score_requires_complete_20_day_coverage(self):
+        trend = {"total_20d_net": 1_000_000, "total_20d_coverage": 20}
+        self.assertEqual(trend_shadow_score(trend, 1_000_000), 2)
+        trend["total_20d_coverage"] = 19
+        self.assertIsNone(trend_shadow_score(trend, 1_000_000))
+
+    def test_trend_shadow_score_normalizes_by_turnover_volume(self):
+        positive = {"total_20d_net": 1_000_000, "total_20d_coverage": 20}
+        negative = {"total_20d_net": -2_000_000, "total_20d_coverage": 20}
+        self.assertEqual(trend_shadow_score(positive, 1_000_000), 1)
+        self.assertEqual(trend_shadow_score(negative, 1_000_000), -1)
+
+    def test_forward_returns_use_only_future_trading_rows(self):
+        index = pd.bdate_range("2026-01-01", periods=30)
+        data = pd.DataFrame({"Close": [100.0 + i for i in range(30)]}, index=index)
+        result = forward_returns(data, index[0].date())
+        self.assertAlmostEqual(result["ret_5d"], 0.05)
+        self.assertAlmostEqual(result["ret_10d"], 0.10)
+        self.assertAlmostEqual(result["ret_20d"], 0.20)
+
+    def test_technical_score_needs_minimum_history(self):
+        index = pd.bdate_range("2026-01-01", periods=19)
+        data = pd.DataFrame({
+            "Open": [10.0] * 19, "High": [11.0] * 19,
+            "Low": [9.0] * 19, "Close": [10.0] * 19,
+            "Volume": [1_000_000] * 19,
+        }, index=index)
+        self.assertIsNone(technical_score(data))
+
+
+if __name__ == "__main__":
+    unittest.main()
