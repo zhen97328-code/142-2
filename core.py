@@ -16,6 +16,8 @@ import pandas as pd
 import requests
 import yfinance as yf
 
+import institutional
+
 logger = logging.getLogger("stockapp")
 
 TZ = ZoneInfo("Asia/Taipei")
@@ -833,6 +835,7 @@ def score_stock(code: str, name: str, multiplier: float):
 
     quality = validate_price_history(df)
     a = compute_technical_analysis(df, vol_multiplier=multiplier)
+    inst = institutional.fetch_institutional_snapshot(code)
     d = a["df"]
     latest = d.iloc[-1]
     if a["latest_vol_ma20"] < MIN_AVG_VOLUME:
@@ -864,10 +867,35 @@ def score_stock(code: str, name: str, multiplier: float):
         score -= 1
         reasons.append(f"乖離20MA過大({gap:.0f}%)")
 
+    institutional_score = 0
+    if inst.get("status") == "合格":
+        net_ratio = inst["total_net"] / a["latest_vol_ma20"] if a["latest_vol_ma20"] > 0 else 0.0
+        if net_ratio >= 0.05:
+            institutional_score = 2
+            reasons.append(f"三大法人合計買超（{inst['total_net']:,} 股，約均量 {net_ratio:.1%}）")
+        elif net_ratio > 0:
+            institutional_score = 1
+            reasons.append(f"三大法人小幅買超（{inst['total_net']:,} 股）")
+        elif net_ratio < -0.05:
+            institutional_score = -1
+            reasons.append(f"三大法人合計賣超（{inst['total_net']:,} 股）")
+        score += institutional_score
+    else:
+        reasons.append("法人籌碼資料不足，未納入評分")
+
     return {
         "code": code, "name": name, "date": a["latest_date"],
         "close": round(close, 2), "chg": round(chg, 2), "score": score,
         "vol_ratio": round(a["today_vol_ratio"], 2),
+        "institutional_status": inst.get("status", "資料不足"),
+        "institutional_date": inst.get("date", ""),
+        "institutional_market": inst.get("market", ""),
+        "institutional_source": inst.get("source", ""),
+        "foreign_net": inst.get("foreign_net"),
+        "trust_net": inst.get("trust_net"),
+        "dealer_net": inst.get("dealer_net"),
+        "institutional_total_net": inst.get("total_net"),
+        "institutional_score": institutional_score,
         "data_source": _symbol,
         "data_status": "最新交易日" if a["latest_date"] == datetime.now(TZ).strftime("%Y-%m-%d") else "非當日資料",
         "data_quality": quality["status"],
