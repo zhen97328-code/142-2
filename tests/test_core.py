@@ -85,5 +85,68 @@ class ScanDiagnosticsTests(unittest.TestCase):
         )
 
 
+class MarketDataValidationTests(unittest.TestCase):
+    class FakeResponse:
+        def __init__(self, payload):
+            self.payload = payload
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self.payload
+
+    def test_market_turnover_parser_uses_official_market_fields(self):
+        twse = [{"Code": "2330", "Name": "台積電", "TradeValue": "1,234,000"}]
+        tpex = [{
+            "SecuritiesCompanyCode": "6488",
+            "CompanyName": "環球晶",
+            "TransactionAmount": "987,000",
+        }]
+
+        self.assertEqual(
+            core._parse_market_turnover_rows(twse, "TWSE"),
+            [("2330", "台積電", 1234000.0)],
+        )
+        self.assertEqual(
+            core._parse_market_turnover_rows(tpex, "TPEx"),
+            [("6488", "環球晶", 987000.0)],
+        )
+
+    def test_top_turnover_refuses_partial_market_results_on_schema_mismatch(self):
+        twse = self.FakeResponse([
+            {"Code": "2330", "Name": "台積電", "TradeValue": "1,234,000"}
+        ])
+        # 非空資料，但 TPEx 欄位不符合官方 schema，必須拒絕只回傳上市排行。
+        tpex = self.FakeResponse([
+            {"Code": "6488", "Name": "環球晶", "TradeValue": "987,000"}
+        ])
+
+        from unittest.mock import patch
+        with patch.object(core.requests, "get", side_effect=[twse, tpex]):
+            self.assertEqual(core.get_top_turnover(10), [])
+
+    def test_top_turnover_combines_and_sorts_both_markets(self):
+        twse = self.FakeResponse([
+            {"Code": "2330", "Name": "台積電", "TradeValue": "1,234,000"},
+            {"Code": "2317", "Name": "鴻海", "TradeValue": "800,000"},
+            {"Code": "0050", "Name": "元大台灣50", "TradeValue": "9,999,000"},
+        ])
+        tpex = self.FakeResponse([
+            {"SecuritiesCompanyCode": "6488", "CompanyName": "環球晶",
+             "TransactionAmount": "987,000"}
+        ])
+
+        from unittest.mock import patch
+        with patch.object(core.requests, "get", side_effect=[twse, tpex]):
+            result = core.get_top_turnover(10)
+
+        self.assertEqual(result, [
+            ("2330", "台積電"),
+            ("6488", "環球晶"),
+            ("2317", "鴻海"),
+        ])
+
+
 if __name__ == "__main__":
     unittest.main()
