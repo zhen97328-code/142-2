@@ -608,17 +608,45 @@ def _parse_turnover_amount(value) -> float:
         return 0.0
 
 
+def _parse_market_turnover_rows(payload, market: str) -> list[tuple[str, str, float]]:
+    """依市場官方欄位解析成交值；欄位不符或無有效個股時視為來源驗證失敗。"""
+    if not isinstance(payload, list) or not payload:
+        raise ValueError(f"{market} API 回傳空資料或非清單格式")
+
+    parsed = []
+    for row in payload:
+        if not isinstance(row, dict):
+            continue
+        if market == "TWSE":
+            code = str(row.get("Code", "")).strip()
+            name = str(row.get("Name", "")).strip()
+            amount = _parse_turnover_amount(row.get("TradeValue"))
+        elif market == "TPEx":
+            code = str(row.get("SecuritiesCompanyCode", "")).strip()
+            name = str(row.get("CompanyName", "")).strip()
+            amount = _parse_turnover_amount(row.get("TransactionAmount"))
+        else:
+            raise ValueError(f"不支援的市場來源：{market}")
+
+        # 只納入一般股票代號；排除 00 開頭 ETF，避免把 ETF 混入個股排名。
+        if not (code.isdigit() and 4 <= len(code) <= 6):
+            continue
+        if code.startswith("00") or not name or amount <= 0:
+            continue
+        parsed.append((code, name, amount))
+
+    if not parsed:
+        raise ValueError(
+            f"{market} API 雖有回傳資料，但找不到符合預期欄位的有效個股成交值"
+        )
+    return parsed
+
+
 def get_top_turnover(n: int) -> list[tuple[str, str]]:
-    """合併上市與上櫃個股成交值排名；任一市場資料失敗即停止，避免假稱全市場。"""
+    """合併上市與上櫃個股成交值排名；任一市場未通過欄位驗證即停止。"""
     sources = (
-        (
-            "TWSE",
-            "https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL",
-        ),
-        (
-            "TPEx",
-            "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_quotes",
-        ),
+        ("TWSE", "https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL"),
+        ("TPEx", "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_quotes"),
     )
     merged: dict[str, tuple[float, str]] = {}
 
@@ -626,37 +654,14 @@ def get_top_turnover(n: int) -> list[tuple[str, str]]:
         try:
             resp = requests.get(url, headers=HEADERS, timeout=15)
             resp.raise_for_status()
-            payload = resp.json()
-            if not isinstance(payload, list) or not payload:
-                raise ValueError(f"{market} API 回傳空資料或非清單格式")
-
-            for row in payload:
-                if market == "TWSE":
-                    code = str(row.get("Code", "")).strip()
-                    name = str(row.get("Name", "")).strip()
-                    amount = _parse_turnover_amount(row.get("TradeValue"))
-                else:
-                    code = str(row.get("SecuritiesCompanyCode") or row.get("Code") or "").strip()
-                    name = str(row.get("CompanyName") or row.get("Name") or "").strip()
-                    amount = _parse_turnover_amount(
-                        row.get("TransactionAmount")
-                        or row.get("TradeValue")
-                        or row.get("TradingValue")
-                    )
-
-                # 只納入一般股票代號；排除 00 開頭 ETF，避免把 ETF 混入個股排名。
-                if not (code.isdigit() and 4 <= len(code) <= 6):
-                    continue
-                if code.startswith("00") or not name or amount <= 0:
-                    continue
-
+            parsed_rows = _parse_market_turnover_rows(resp.json(), market)
+            for code, name, amount in parsed_rows:
                 previous = merged.get(code)
                 if previous is None or amount > previous[0]:
                     merged[code] = (amount, name)
-
         except Exception as exc:
             logger.error(
-                "取得%s成交值資料失敗；本次不提供不完整的全市場排名：%s",
+                "取得%s成交值資料或欄位驗證失敗；本次不提供不完整的全市場排名：%s",
                 market,
                 exc,
             )
