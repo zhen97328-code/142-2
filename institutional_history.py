@@ -131,8 +131,7 @@ def _fetch_day(market, day):
     last_error = None
     for attempt in range(3):
         try:
-            # Separate connect/read timeouts: tolerate a slow official endpoint
-            # without allowing one request to stall the entire backtest forever.
+            # Separate connect/read timeouts to bound each official API request.
             response = requests.get(url, params=params, headers=HEADERS, timeout=(8, 25))
             response.raise_for_status()
             payload = response.json()
@@ -141,10 +140,35 @@ def _fetch_day(market, day):
             with _CACHE_LOCK:
                 _DAY_CACHE[key] = (time.monotonic() + _CACHE_TTL, result)
             return result
+        except requests.exceptions.RequestException as exc:
+            last_error = str(exc)
+            retryable = isinstance(exc, (
+                requests.exceptions.Timeout,
+                requests.exceptions.ConnectionError,
+                requests.exceptions.ChunkedEncodingError,
+            ))
+            if isinstance(exc, requests.exceptions.HTTPError):
+                status_code = getattr(getattr(exc, "response", None), "status_code", None)
+                retryable = status_code == 429 or (status_code is not None and status_code >= 500)
+            if not retryable or attempt == 2:
+                break
+            retry_after = None
+            response_obj = getattr(exc, "response", None)
+            if response_obj is not None:
+                retry_after = getattr(response_obj, "headers", {}).get("Retry-After")
+            try:
+                delay = min(5.0, max(0.0, float(retry_after))) if retry_after else 0.5 * (2 ** attempt)
+            except (TypeError, ValueError):
+                delay = 0.5 * (2 ** attempt)
+            time.sleep(delay)
+        except (ValueError, TypeError, KeyError) as exc:
+            # Schema/date/JSON problems are data-quality failures, not transient
+            # transport errors; retrying them only delays a clear warning.
+            last_error = str(exc)
+            break
         except Exception as exc:
             last_error = str(exc)
-            if attempt < 2:
-                time.sleep(0.5 * (2 ** attempt))
+            break
     result = {"ok": False, "records": {}, "error": last_error or "未知 API 錯誤"}
     # Keep failures briefly only; a transient timeout should not poison later
     # requests for the same market/date for five minutes.
