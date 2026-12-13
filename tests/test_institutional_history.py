@@ -102,6 +102,38 @@ class HistoricalInstitutionalTests(unittest.TestCase):
         self.assertEqual(result["total_5d_net"], 75)
         self.assertEqual(result["status"], "合格")
 
+    def test_fetch_day_retries_transient_timeout_then_succeeds(self):
+        day = date(2026, 12, 11)
+        history.clear_history_cache()
+
+        class FakeResponse:
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return {
+                    "date": "20261211",
+                    "fields": [
+                        "證券代號", "外陸資買賣超股數(不含外資自營商)",
+                        "投信買賣超股數", "自營商買賣超股數",
+                        "三大法人買賣超股數",
+                    ],
+                    "data": [["2330", "100", "20", "30", "150"]],
+                }
+
+        with patch.object(history.requests, "get",
+                          side_effect=[history.requests.Timeout("timeout"),
+                                       history.requests.Timeout("timeout"),
+                                       FakeResponse()]) as mocked, \\
+             patch.object(history.time, "sleep"):
+            result = history._fetch_day("上市", day)
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["records"]["2330"]["total"], 150)
+        self.assertEqual(mocked.call_count, 3)
+        self.assertEqual(mocked.call_args.kwargs["timeout"], (8, 25))
+        history.clear_history_cache()
+
     def test_missing_stock_day_is_not_zero_and_breaks_streak(self):
         newest = date(2026, 12, 11)
         previous = newest - timedelta(days=1)
