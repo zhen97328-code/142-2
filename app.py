@@ -212,6 +212,7 @@ def scan_table(df: pd.DataFrame) -> pd.DataFrame:
             "reasons": "訊號", "breakout": "突破參考", "stop": "停損參考",
             "data_source": "資料來源", "data_status": "資料日期狀態",
             "data_quality": "資料品質", "data_age_days": "資料距今天數",
+            "data_age_trading_days": "經過交易日數", "data_calendar_status": "行事曆依據",
             "data_warnings": "品質提醒",
         }
     )
