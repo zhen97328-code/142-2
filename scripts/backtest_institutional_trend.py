@@ -140,7 +140,8 @@ def run_backtest():
     symbols = {}
     for code, name, market in SAMPLE:
         logging.info("下載 %s %s 歷史股價", code, name)
-        frame, symbol = core.fetch_tw_stock_df(code, start)
+        yahoo_symbol = f"{code}.TWO" if market == "上櫃" else f"{code}.TW"
+        frame, symbol = core.fetch_tw_stock_df(yahoo_symbol, start)
         if frame.empty or symbol is None:
             logging.warning("%s 股價資料不可用，略過", code)
             continue
@@ -173,8 +174,11 @@ def run_backtest():
             if cache_key not in trend_cache:
                 trend_cache[cache_key] = {}
             if code not in trend_cache[cache_key]:
+                # Use this stock's actual historical exchange sessions, not weekdays.
+                stock_sessions = [d.date() for d in index_dates[:pos + 1][-20:]]
                 trend_cache[cache_key][code] = history.fetch_institutional_trend(
-                    code, market, days=20, end_date=signal_date
+                    code, market, days=20, end_date=signal_date,
+                    session_dates=stock_sessions,
                 )
             trend = trend_cache[cache_key][code]
             if trend.get("status") != "合格" or trend.get("market_sessions") != 20:
