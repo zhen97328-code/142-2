@@ -37,10 +37,11 @@ jobs:
       - name: Run point-in-time pilot backtest
         run: python scripts/backtest_institutional_trend.py
       - name: Upload backtest outputs
+        if: always()
         uses: actions/upload-artifact@v5
         with:
           name: institutional-trend-pilot-backtest
           path: |
             institutional_trend_backtest_detail.csv
             institutional_trend_backtest_summary.csv
-          if-no-files-found: error
+          if-no-files-found: warn

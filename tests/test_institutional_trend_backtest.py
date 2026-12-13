@@ -10,6 +10,8 @@ from scripts.backtest_institutional_trend import (
     forward_returns,
     technical_score,
     trend_shadow_score,
+    _signal_dates,
+    backtest_coverage,
 )
 
 
@@ -40,7 +42,34 @@ class InstitutionalTrendBacktestTests(unittest.TestCase):
         self.assertAlmostEqual(result["ret_10d"], 0.10)
         self.assertAlmostEqual(result["ret_20d"], 0.20)
 
-    def test_backtest_price_history_excludes_confirmed_market_closures(self):
+    def test_signal_dates_select_six_non_overlapping_20_session_windows(self):
+        index = pd.bdate_range("2026-01-01", periods=160)
+        data = pd.DataFrame({"Close": [100.0] * len(index)}, index=index)
+        dates = _signal_dates([data])
+        self.assertEqual(len(dates), 6)
+        positions = [index.get_loc(pd.Timestamp(day)) for day in dates]
+        self.assertEqual([b - a for a, b in zip(positions, positions[1:])], [20] * 5)
+        self.assertEqual(positions[-1], len(index) - 21)
+
+    def test_signal_dates_require_enough_history_for_all_windows(self):
+        index = pd.bdate_range("2026-01-01", periods=144)
+        data = pd.DataFrame({"Close": [100.0] * len(index)}, index=index)
+        with self.assertRaisesRegex(RuntimeError, "145"):
+            _signal_dates([data])
+
+    def test_backtest_coverage_requires_every_expected_stock_per_date(self):
+        detail = pd.DataFrame([
+            {"date": "2026-09-11", "code": "2330"},
+            {"date": "2026-09-11", "code": "2317"},
+            {"date": "2026-10-14", "code": "2330"},
+        ])
+        dates = [date(2026, 9, 11), date(2026, 10, 14)]
+        coverage, incomplete = backtest_coverage(detail, dates, ["2330", "2317"])
+        self.assertEqual(coverage["2026-09-11"]["ratio"], 1.0)
+        self.assertEqual(coverage["2026-10-14"]["ratio"], 0.5)
+        self.assertEqual(coverage["2026-10-14"]["missing_codes"], ["2317"])
+        self.assertEqual(incomplete, ["2026-10-14"])
+
         index = pd.to_datetime([
             "2026-10-22", "2026-10-23", "2026-10-26", "2026-10-27",
         ])

@@ -129,10 +129,35 @@ def _signal_dates(frames):
         dates = set(_date_index(frame).date)
         available = dates if available is None else available.intersection(dates)
     ordered = sorted(available or [])
-    if len(ordered) < 70:
-        raise RuntimeError("樣本共同歷史交易日不足 70 日，無法進行多期回測")
-    # Three non-overlapping-ish historical snapshots; each has 20-session lookback.
-    return [ordered[-61], ordered[-41], ordered[-21]]
+    if len(ordered) < 145:
+        raise RuntimeError("樣本共同歷史交易日不足 145 日，無法進行六期且具備前後資料的回測")
+    # Six signal dates spaced 20 trading sessions apart. Their 20-session
+    # forward-return windows do not overlap, reducing temporal dependence.
+    return [
+        ordered[-121], ordered[-101], ordered[-81],
+        ordered[-61], ordered[-41], ordered[-21],
+    ]
+
+
+def backtest_coverage(detail, signal_dates, expected_codes):
+    """Return per-date sample coverage and list dates missing any expected stock."""
+    expected = {str(code) for code in expected_codes}
+    coverage = {}
+    incomplete = []
+    for signal_date in signal_dates:
+        date_text = signal_date.isoformat()
+        rows = detail[detail["date"] == date_text]
+        observed = set(rows["code"].astype(str)) & expected
+        missing = sorted(expected - observed)
+        coverage[date_text] = {
+            "observed": len(observed),
+            "expected": len(expected),
+            "ratio": round(len(observed) / len(expected), 4) if expected else 0.0,
+            "missing_codes": missing,
+        }
+        if missing:
+            incomplete.append(date_text)
+    return coverage, incomplete
 
 
 def run_backtest():
@@ -240,13 +265,25 @@ def run_backtest():
     summary_df = pd.DataFrame(summary)
     summary_path = Path("institutional_trend_backtest_summary.csv")
     summary_df.to_csv(summary_path, index=False, encoding="utf-8-sig")
+    coverage_by_date, incomplete_dates = backtest_coverage(
+        detail, dates, frames.keys()
+    )
+    expected_observations = len(frames) * len(dates)
     print("BACKTEST_SAMPLE_STOCKS:", len(frames))
     print("BACKTEST_SIGNAL_DATES:", [str(d) for d in dates])
+    print("BACKTEST_EXPECTED_OBSERVATIONS:", expected_observations)
     print("BACKTEST_OBSERVATIONS:", len(detail))
+    print("BACKTEST_COVERAGE_BY_DATE:", json.dumps(coverage_by_date, ensure_ascii=False, sort_keys=True))
     print("BACKTEST_SUMMARY:")
     print(summary_df.to_string(index=False))
     print("DETAIL_FILE:", detail_path)
     print("SUMMARY_FILE:", summary_path)
+    if incomplete_dates:
+        raise RuntimeError(
+            "回測資料完整度未達 100%，拒絕將不完整樣本視為有效比較；"
+            f"缺資料日期：{', '.join(incomplete_dates)}。"
+            "請檢查 detail CSV 與日期覆蓋診斷。"
+        )
 
 
 if __name__ == "__main__":
