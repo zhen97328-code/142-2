@@ -20,6 +20,14 @@ def latest_market_day(market):
             print(f"{market}_ROWS: {len(result['records'])}")
             sample_code = next(iter(result["records"]))
             print(f"{market}_SAMPLE: {sample_code} {result['records'][sample_code]}")
+            trend = history.fetch_institutional_trend(sample_code, market, days=20)
+            print(f"{market}_TREND_STATUS: {trend.get('status')}")
+            print(f"{market}_TREND_SESSIONS: {trend.get('market_sessions')}")
+            print(f"{market}_TREND_COVERAGE: {trend.get('coverage')}")
+            if trend.get("status") != "合格" or trend.get("market_sessions", 0) < 20:
+                raise RuntimeError(f"{market} 20-session trend retrieval incomplete: {trend.get('warnings')}")
+            print(f"{market}_TOTAL_5D: {trend.get('total_5d_net')}")
+            print(f"{market}_TOTAL_20D: {trend.get('total_20d_net')}")
             return True
         if not result["ok"]:
             errors.append(f"{day.isoformat()}: {result['error']}")
