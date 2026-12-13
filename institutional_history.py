@@ -218,7 +218,7 @@ def _streak(values):
     return count
 
 
-def summarize_trend(records_by_date, stock_code, windows=(5, 10, 20)):
+def summarize_trend(records_by_date, stock_code, windows=(5, 10, 20), required_sessions=None):
     """Summarize newest-first verified sessions; absent stock rows remain missing."""
     code = str(stock_code).strip().upper().replace(".TW", "").replace(".TWO", "")
     dates = sorted(records_by_date, reverse=True)
@@ -237,7 +237,7 @@ def summarize_trend(records_by_date, stock_code, windows=(5, 10, 20)):
             complete = len(sample) == window and all(v is not None for v in sample)
             result[f"{key}_{window}d_net"] = sum(sample) if complete else None
             result[f"{key}_{window}d_coverage"] = sum(v is not None for v in sample)
-    required_window = max(windows) if windows else len(dates)
+    required_window = int(required_sessions) if required_sessions is not None else (max(windows) if windows else len(dates))
     required_coverage = result.get(f"total_{required_window}d_coverage", 0)
     complete_stock_history = len(dates) >= required_window and required_coverage == required_window
     result["status"] = "合格" if complete_stock_history else "資料不足"
@@ -292,7 +292,7 @@ def fetch_institutional_trend(stock_code, market, days=20, end_date=None, sessio
                     records_by_date[cursor] = day_result["records"]
             cursor -= timedelta(days=1)
             calendar_days += 1
-    summary = summarize_trend(records_by_date, stock_code)
+    summary = summarize_trend(records_by_date, stock_code, required_sessions=requested)
     if errors:
         summary["status"] = "資料不足"
         summary["warnings"] = ["歷史 API 有日期查詢失敗或無有效資料列，無法確認交易日完整性"] + errors[:5]
