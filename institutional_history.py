@@ -265,6 +265,7 @@ def fetch_institutional_trend(stock_code, market, days=20, end_date=None, sessio
     end = end_date or datetime.now(TZ).date()
     records_by_date = {}
     errors = []
+    deferred_current_day = False
     if session_dates is not None:
         # Backtests supply the complete price-history index up to the signal date.
         # Filter weekends and verified closure dates before choosing the newest N
@@ -282,7 +283,6 @@ def fetch_institutional_trend(stock_code, market, days=20, end_date=None, sessio
         cursor = end
         calendar_days = 0
         current_day = datetime.now(TZ).date()
-        deferred_current_day = False
         while len(records_by_date) < requested and calendar_days < 55:
             if not is_market_closed(cursor):
                 day_result = _fetch_day(market, cursor)
