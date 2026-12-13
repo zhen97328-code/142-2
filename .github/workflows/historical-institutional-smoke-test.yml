@@ -6,6 +6,7 @@ on:
       - improve-data-quality-phase1
     paths:
       - "institutional_history.py"
+      - "market_calendar.py"
       - "scripts/smoke_institutional_history.py"
       - ".github/workflows/historical-institutional-smoke-test.yml"
   workflow_dispatch:

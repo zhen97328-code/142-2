@@ -1,6 +1,6 @@
 """Tests for historical institutional trend parsing and completeness."""
 import unittest
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from unittest.mock import patch
 
 import institutional_history as history
@@ -131,6 +131,39 @@ class HistoricalInstitutionalTests(unittest.TestCase):
         self.assertNotIn(date(2026, 10, 26), calls)
         self.assertEqual(result["market_sessions"], 5)
         self.assertEqual(result["status"], "合格")
+
+    def test_live_trend_defers_only_current_day_no_report(self):
+        current_day = date(2026, 12, 14)
+        calls = []
+
+        class FrozenDateTime:
+            @staticmethod
+            def now(tz=None):
+                return datetime(2026, 12, 14, 0, 11, tzinfo=tz)
+
+        def fake_fetch(market, day):
+            calls.append(day)
+            if day == current_day:
+                return {
+                    "ok": False,
+                    "records": {},
+                    "error": "TWSE T86 stat 非 OK：很抱歉，沒有符合條件的資料!",
+                }
+            return {"ok": True, "records": {"2330": {
+                "foreign": 10, "trust": 2, "dealer": 3, "total": 15,
+            }}, "error": None}
+
+        with patch.object(history, "datetime", FrozenDateTime):
+            with patch.object(history, "_fetch_day", side_effect=fake_fetch):
+                result = history.fetch_institutional_trend("2330", "上市", days=20)
+
+        self.assertEqual(result["status"], "合格")
+        self.assertEqual(result["market_sessions"], 20)
+        self.assertNotIn(current_day, result["session_dates"])
+        self.assertEqual(result["latest_date"], "2026-12-11")
+        self.assertIn("當日法人報表尚未發布", result["warnings"][-1])
+        self.assertEqual(calls[0], current_day)
+        self.assertNotIn(current_day, result["session_dates"])
 
     def test_fetch_day_retries_transient_timeout_then_succeeds(self):
         day = date(2026, 12, 11)

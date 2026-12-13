@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 
 import requests
 
-from market_calendar import filter_session_dates
+from market_calendar import filter_session_dates, is_market_closed
 
 TZ = ZoneInfo("Asia/Taipei")
 HEADERS = {"User-Agent": "Mozilla/5.0"}
@@ -281,11 +281,23 @@ def fetch_institutional_trend(stock_code, market, days=20, end_date=None, sessio
     else:
         cursor = end
         calendar_days = 0
+        current_day = datetime.now(TZ).date()
+        deferred_current_day = False
         while len(records_by_date) < requested and calendar_days < 55:
-            if cursor.weekday() < 5:
+            if not is_market_closed(cursor):
                 day_result = _fetch_day(market, cursor)
                 if not day_result["ok"]:
-                    errors.append(f"{cursor.isoformat()}：{day_result['error']}")
+                    error = str(day_result.get("error") or "未知 API 錯誤")
+                    # The current day's official report is not available before
+                    # the exchange publishes it. Defer only this exact no-data
+                    # response; transport/schema failures remain visible errors.
+                    expected_unpublished_today = (
+                        cursor == current_day and "沒有符合條件的資料" in error
+                    )
+                    if expected_unpublished_today:
+                        deferred_current_day = True
+                    else:
+                        errors.append(f"{cursor.isoformat()}：{error}")
                 elif day_result["records"]:
                     records_by_date[cursor] = day_result["records"]
             cursor -= timedelta(days=1)
@@ -300,6 +312,9 @@ def fetch_institutional_trend(stock_code, market, days=20, end_date=None, sessio
     elif summary.get("status") != "合格":
         summary["status"] = "資料不足"
         summary["warnings"] = summary.get("warnings") or ["個股法人資料完整度不足"]
+    if deferred_current_day:
+        summary.setdefault("warnings", [])
+        summary["warnings"].append("當日法人報表尚未發布，已改用最近可驗證交易日計算")
     summary["market"] = market
     summary["requested_sessions"] = requested
     summary["market_sessions"] = len(records_by_date)
