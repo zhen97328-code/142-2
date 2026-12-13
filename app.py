@@ -211,6 +211,8 @@ def scan_table(df: pd.DataFrame) -> pd.DataFrame:
             "chg": "漲跌%", "score": "分數", "vol_ratio": "量比",
             "reasons": "訊號", "breakout": "突破參考", "stop": "停損參考",
             "data_source": "資料來源", "data_status": "資料日期狀態",
+            "data_quality": "資料品質", "data_age_days": "資料距今天數",
+            "data_warnings": "品質提醒",
         }
     )
 
@@ -335,7 +337,8 @@ with tab_scan:
                 f"候選 {stats.get('requested', 0)} 檔｜"
                 f"成功分析 {stats.get('qualified', 0)} 檔｜"
                 f"資料不足/流動性排除 {stats.get('excluded', 0)} 檔｜"
-                f"分析錯誤 {stats.get('errors', 0)} 檔"
+                f"分析錯誤 {stats.get('errors', 0)} 檔｜"
+                f"品質提醒 {stats.get('quality_warnings', 0)} 檔"
             )
         if df_scan.empty:
             st.warning("沒有取得可用資料；請檢查資料來源、網路狀態或候選股票清單。")
