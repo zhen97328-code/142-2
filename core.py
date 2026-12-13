@@ -777,11 +777,11 @@ def validate_price_history(
 
     warnings = []
     years = set(range(latest_date.year, reference_date.year + 1))
-    holiday_sets = {year: _fetch_twse_holidays(year) for year in years}
-    calendar_verified = all(value is not None for value in holiday_sets.values())
+    holiday_sets = ({year: _fetch_twse_holidays(year) for year in years} if age_days else {})
+    calendar_verified = age_days == 0 or all(value is not None for value in holiday_sets.values())
 
     if calendar_verified:
-        holidays = set().union(*holiday_sets.values())
+        holidays = set().union(*holiday_sets.values()) if holiday_sets else set()
         trading_days_elapsed = sum(
             1 for offset in range(1, age_days + 1)
             if (latest_date + timedelta(days=offset)).weekday() < 5
@@ -872,6 +872,8 @@ def score_stock(code: str, name: str, multiplier: float):
         "data_status": "最新交易日" if a["latest_date"] == datetime.now(TZ).strftime("%Y-%m-%d") else "非當日資料",
         "data_quality": quality["status"],
         "data_age_days": quality["age_days"],
+        "data_age_trading_days": quality["age_trading_days"],
+        "data_calendar_status": quality["calendar_status"],
         "data_warnings": "；".join(quality["warnings"]) if quality["warnings"] else "",
         "reasons": "、".join(reasons) if reasons else "無明顯訊號",
         "breakout": a["breakout_price"], "stop": a["stop_breakout"],
