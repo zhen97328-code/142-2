@@ -1,5 +1,9 @@
 """Live smoke test for the production historical institutional parsers."""
 from datetime import datetime, timedelta
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import institutional_history as history
 
