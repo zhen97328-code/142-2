@@ -99,7 +99,7 @@ def make_chart(a: dict, mult: float):
             go.Scatter(
                 x=recent.index, y=recent["Low"] * 0.985, mode="markers",
                 marker=dict(symbol="triangle-up", size=12, color="red"),
-                name=f"近一月大買量（>{mult}倍均量）",
+                name=f"近一月放量收紅（>{mult}倍均量；非法人買超）",
             ),
             row=1, col=1,
         )
@@ -133,7 +133,11 @@ def render_stock(code: str, name: str | None, mult: float) -> bool:
         st.error(f"找不到 {name or code} 的歷史股價資料，請確認代號是否正確。")
         return False
 
-    a = core.compute_technical_analysis(df, vol_multiplier=mult)
+    try:
+        a = core.compute_technical_analysis(df, vol_multiplier=mult)
+    except ValueError as exc:
+        st.warning(f"目前無法進行可靠分析：{exc}")
+        return False
     d = a["df"]
     chg = (a["latest_close"] / float(d["Close"].iloc[-2]) - 1) * 100 if len(d) > 1 else 0.0
 
@@ -143,7 +147,8 @@ def render_stock(code: str, name: str | None, mult: float) -> bool:
     c2.metric("今日量 / 近月均量", f"{a['today_vol_ratio']:.2f} 倍")
     c3.metric("短期趨勢 (MA5)", a["short_trend"])
     c4.metric("中期趨勢 (MA20)", a["mid_trend"])
-    st.caption(f"資料日期：{a['latest_date']}｜近一月大買量訊號：{len(a['recent_large_buy'])} 次")
+    freshness = "最新交易日資料" if a["latest_date"] == datetime.now(core.TZ).strftime("%Y-%m-%d") else "非當日資料，請勿視為即時行情"
+    st.caption(f"資料來源：Yahoo Finance（{symbol}）｜資料日期：{a['latest_date']}｜資料狀態：{freshness}｜近一月放量收紅訊號：{len(a['recent_large_buy'])} 次")
 
     st.plotly_chart(
         make_chart(a, mult),
