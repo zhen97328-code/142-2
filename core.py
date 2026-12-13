@@ -686,6 +686,66 @@ def get_candidate_pool(mode: str, top_n: int) -> list[tuple[str, str]]:
     return list(merged.items())
 
 
+def validate_price_history(df: pd.DataFrame, max_age_days: int = 10, as_of=None) -> dict:
+    """檢查掃描用日線資料的新鮮度與 OHLCV 合理性；不合格資料不得進入評分。"""
+    required = {"Open", "High", "Low", "Close", "Volume"}
+    missing_columns = sorted(required.difference(df.columns))
+    if missing_columns:
+        raise ValueError(f"資料品質不合格：缺少欄位 {', '.join(missing_columns)}")
+    if df.empty:
+        raise ValueError("資料品質不合格：沒有任何價格資料")
+
+    data = df.copy().sort_index()
+    if data.index.has_duplicates:
+        raise ValueError("資料品質不合格：交易日期重複")
+    if not isinstance(data.index, pd.DatetimeIndex):
+        raise ValueError("資料品質不合格：日期索引不是 DatetimeIndex")
+
+    numeric = data[["Open", "High", "Low", "Close", "Volume"]].apply(
+        pd.to_numeric, errors="coerce"
+    )
+    missing_rows = int(numeric.isna().any(axis=1).sum())
+    clean = numeric.dropna()
+    if clean.empty:
+        raise ValueError("資料品質不合格：沒有完整 OHLCV 紀錄")
+    if (clean[["Open", "High", "Low", "Close"]] <= 0).any().any():
+        raise ValueError("資料品質不合格：價格必須大於零")
+    if (clean["Volume"] < 0).any():
+        raise ValueError("資料品質不合格：成交量不可為負數")
+    invalid_ohlc = (
+        (clean["High"] < clean[["Open", "Close", "Low"]].max(axis=1))
+        | (clean["Low"] > clean[["Open", "Close"]].min(axis=1))
+    )
+    if invalid_ohlc.any():
+        raise ValueError(f"資料品質不合格：發現 {int(invalid_ohlc.sum())} 筆 OHLC 價格關係異常")
+
+    latest_date = pd.Timestamp(clean.index[-1]).date()
+    reference_date = pd.Timestamp(as_of).date() if as_of is not None else datetime.now(TZ).date()
+    age_days = (reference_date - latest_date).days
+    if age_days < 0:
+        raise ValueError("資料品質不合格：最新交易日期晚於檢查日期")
+    if age_days > max_age_days:
+        raise ValueError(
+            f"資料已過期：最新資料 {latest_date.isoformat()}，距檢查日 {age_days} 天"
+        )
+
+    warnings = []
+    if missing_rows:
+        warnings.append(f"{missing_rows} 筆紀錄含缺漏欄位")
+    zero_volume_rows = int((clean["Volume"] == 0).sum())
+    if zero_volume_rows:
+        warnings.append(f"{zero_volume_rows} 筆紀錄成交量為零")
+    return {
+        "status": "注意" if warnings else "合格",
+        "latest_date": latest_date.isoformat(),
+        "age_days": age_days,
+        "warnings": warnings,
+        "valid_rows": int(len(clean)),
+        "missing_rows": missing_rows,
+        "zero_volume_rows": zero_volume_rows,
+    }
+
+
 def score_stock(code: str, name: str, multiplier: float):
     """技術面打分；資料不足或流動性太低回傳 None"""
     start = (datetime.now(TZ) - timedelta(days=150)).strftime("%Y-%m-%d")
@@ -693,6 +753,7 @@ def score_stock(code: str, name: str, multiplier: float):
     if df.empty or len(df) < 25:
         return None
 
+    quality = validate_price_history(df)
     a = compute_technical_analysis(df, vol_multiplier=multiplier)
     d = a["df"]
     latest = d.iloc[-1]
@@ -731,6 +792,9 @@ def score_stock(code: str, name: str, multiplier: float):
         "vol_ratio": round(a["today_vol_ratio"], 2),
         "data_source": _symbol,
         "data_status": "最新交易日" if a["latest_date"] == datetime.now(TZ).strftime("%Y-%m-%d") else "非當日資料",
+        "data_quality": quality["status"],
+        "data_age_days": quality["age_days"],
+        "data_warnings": "；".join(quality["warnings"]) if quality["warnings"] else "",
         "reasons": "、".join(reasons) if reasons else "無明顯訊號",
         "breakout": a["breakout_price"], "stop": a["stop_breakout"],
     }
@@ -756,6 +820,10 @@ def scan_pool(pool, multiplier: float, workers: int = 6) -> pd.DataFrame:
         "qualified": len(results),
         "excluded": sum(status == "excluded" for _, status in outcomes),
         "errors": sum(status == "error" for _, status in outcomes),
+        "quality_warnings": sum(
+            bool(result and result.get("data_quality") == "注意")
+            for result, _ in outcomes
+        ),
     }
     df = pd.DataFrame(results)
     if not df.empty:
