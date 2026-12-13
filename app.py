@@ -187,7 +187,7 @@ def render_stock(code: str, name: str | None, mult: float) -> bool:
                 st.caption(
                     f"市場：{trend.get('market')}｜最新交易日：{trend.get('latest_date')}｜"
                     f"已取得 {trend.get('market_sessions', 0)} 個市場交易日；"
-                    f"該股有效資料 {trend.get('coverage', 0')} 筆"
+                    f"該股有效資料 {trend.get('coverage', 0)} 筆"
                 )
                 avg_volume = float(a["latest_vol_ma20"])
                 trend_rows = []
