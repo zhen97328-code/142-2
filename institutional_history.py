@@ -182,7 +182,7 @@ def summarize_trend(records_by_date, stock_code, windows=(5, 10, 20)):
     return result
 
 
-def fetch_institutional_trend(stock_code, market, days=20, end_date=None):
+def fetch_institutional_trend(stock_code, market, days=20, end_date=None, session_dates=None):
     """Fetch up to the requested number of verified sessions for one market."""
     if market not in {"上市", "上櫃"}:
         return {"status": "資料不足", "warnings": ["市場參數必須是上市或上櫃"]}
@@ -195,17 +195,33 @@ def fetch_institutional_trend(stock_code, market, days=20, end_date=None):
     end = end_date or datetime.now(TZ).date()
     records_by_date = {}
     errors = []
-    cursor = end
-    calendar_days = 0
-    while len(records_by_date) < requested and calendar_days < 55:
-        if cursor.weekday() < 5:
-            day_result = _fetch_day(market, cursor)
+    if session_dates is not None:
+        # Backtests supply actual exchange sessions from the stock's own OHLC
+        # history, so weekends and exchange holidays are never queried as sessions.
+        target_dates = []
+        for value in session_dates:
+            parsed = value if isinstance(value, date) else _parse_date(value)
+            if parsed and parsed <= end and parsed not in target_dates:
+                target_dates.append(parsed)
+        target_dates = sorted(target_dates, reverse=True)[:requested]
+        for day in target_dates:
+            day_result = _fetch_day(market, day)
             if not day_result["ok"]:
-                errors.append(f"{cursor.isoformat()}：{day_result['error']}")
+                errors.append(f"{day.isoformat()}：{day_result['error']}")
             elif day_result["records"]:
-                records_by_date[cursor] = day_result["records"]
-        cursor -= timedelta(days=1)
-        calendar_days += 1
+                records_by_date[day] = day_result["records"]
+    else:
+        cursor = end
+        calendar_days = 0
+        while len(records_by_date) < requested and calendar_days < 55:
+            if cursor.weekday() < 5:
+                day_result = _fetch_day(market, cursor)
+                if not day_result["ok"]:
+                    errors.append(f"{cursor.isoformat()}：{day_result['error']}")
+                elif day_result["records"]:
+                    records_by_date[cursor] = day_result["records"]
+            cursor -= timedelta(days=1)
+            calendar_days += 1
     summary = summarize_trend(records_by_date, stock_code)
     if errors:
         summary["status"] = "資料不足"
