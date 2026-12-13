@@ -57,5 +57,33 @@ class TechnicalAnalysisValidationTests(unittest.TestCase):
         self.assertFalse(any("主力資金積極進駐" in message for message in result["advice"]))
 
 
+
+class ScanDiagnosticsTests(unittest.TestCase):
+    def test_turnover_amount_parser_handles_commas_and_invalid_values(self):
+        self.assertEqual(core._parse_turnover_amount("1,234,567"), 1234567.0)
+        self.assertEqual(core._parse_turnover_amount("--"), 0.0)
+        self.assertEqual(core._parse_turnover_amount("not-a-number"), 0.0)
+
+    def test_scan_pool_reports_qualified_excluded_and_error_counts(self):
+        from unittest.mock import patch
+
+        def fake_score(code, name, multiplier):
+            if code == "1111":
+                return {"code": code, "name": name, "score": 3, "vol_ratio": 1.2}
+            if code == "2222":
+                return None
+            raise RuntimeError("synthetic test failure")
+
+        candidates = [("1111", "A"), ("2222", "B"), ("3333", "C")]
+        with patch.object(core, "score_stock", side_effect=fake_score):
+            result = core.scan_pool(candidates, multiplier=2.0, workers=1)
+
+        self.assertEqual(len(result), 1)
+        self.assertEqual(
+            result.attrs["scan_stats"],
+            {"requested": 3, "qualified": 1, "excluded": 1, "errors": 1},
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
