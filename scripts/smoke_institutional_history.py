@@ -1,0 +1,28 @@
+"""Live smoke test for the production historical institutional parsers."""
+from datetime import datetime, timedelta
+
+import institutional_history as history
+
+
+def latest_market_day(market):
+    errors = []
+    for offset in range(10):
+        day = (datetime.now(history.TZ).date() - timedelta(days=offset))
+        if day.weekday() >= 5:
+            continue
+        result = history._fetch_day(market, day)
+        if result["ok"] and result["records"]:
+            print(f"{market}_DATE: {day.isoformat()}")
+            print(f"{market}_ROWS: {len(result['records'])}")
+            sample_code = next(iter(result["records"]))
+            print(f"{market}_SAMPLE: {sample_code} {result['records'][sample_code]}")
+            return True
+        if not result["ok"]:
+            errors.append(f"{day.isoformat()}: {result['error']}")
+    raise RuntimeError(f"{market} historical endpoint unavailable: {'; '.join(errors[:3])}")
+
+
+if __name__ == "__main__":
+    latest_market_day("上市")
+    latest_market_day("上櫃")
+    print("LIVE HISTORICAL INSTITUTIONAL CHECK: PASS")
