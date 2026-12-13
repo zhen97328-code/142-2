@@ -210,6 +210,7 @@ def scan_table(df: pd.DataFrame) -> pd.DataFrame:
             "code": "代號", "name": "名稱", "date": "日期", "close": "收盤",
             "chg": "漲跌%", "score": "分數", "vol_ratio": "量比",
             "reasons": "訊號", "breakout": "突破參考", "stop": "停損參考",
+            "data_source": "資料來源", "data_status": "資料日期狀態",
         }
     )
 
@@ -327,11 +328,20 @@ with tab_scan:
 
     df_scan = st.session_state.get("scan_df")
     if df_scan is not None:
+        stats = df_scan.attrs.get("scan_stats", {})
+        if stats:
+            st.caption(
+                f"掃描時間 {st.session_state.get('scan_time', '')}｜"
+                f"候選 {stats.get('requested', 0)} 檔｜"
+                f"成功分析 {stats.get('qualified', 0)} 檔｜"
+                f"資料不足/流動性排除 {stats.get('excluded', 0)} 檔｜"
+                f"分析錯誤 {stats.get('errors', 0)} 檔"
+            )
         if df_scan.empty:
-            st.warning("沒有取得可用資料")
+            st.warning("沒有取得可用資料；請檢查資料來源、網路狀態或候選股票清單。")
         else:
             hit = df_scan[df_scan["score"] >= min_score]
-            st.caption(f"掃描時間 {st.session_state['scan_time']}｜共 {len(df_scan)} 檔，達標 {len(hit)} 檔")
+            st.caption(f"達標 {len(hit)} 檔｜結果依技術條件排序，非報酬保證")
             if hit.empty:
                 st.info("沒有股票達標，以下顯示分數最高的 10 檔")
                 st.dataframe(scan_table(df_scan.head(10)), hide_index=True)
