@@ -686,8 +686,58 @@ def get_candidate_pool(mode: str, top_n: int) -> list[tuple[str, str]]:
     return list(merged.items())
 
 
-def validate_price_history(df: pd.DataFrame, max_age_days: int = 14, as_of=None) -> dict:
-    """檢查掃描用日線資料的新鮮度與 OHLCV 合理性；不合格資料不得進入評分。"""
+# TWSE 官方休市行事曆快取；只快取成功且格式完整的年度資料
+_TWSE_HOLIDAY_CACHE: dict[int, set] = {}
+
+
+def _fetch_twse_holidays(year: int):
+    """讀取證交所 OpenAPI 年度休市資料；無法確認年份時回傳 None。"""
+    if year in _TWSE_HOLIDAY_CACHE:
+        return _TWSE_HOLIDAY_CACHE[year]
+    try:
+        response = requests.get(
+            "https://openapi.twse.com.tw/v1/holidaySchedule/holidaySchedule",
+            headers=HEADERS,
+            timeout=8,
+        )
+        response.raise_for_status()
+        rows = response.json()
+        if not isinstance(rows, list) or not rows:
+            return None
+
+        parsed = []
+        covered_years = set()
+        for row in rows:
+            raw = str(row.get("Date", "")).strip()
+            if len(raw) != 7 or not raw.isdigit():
+                continue
+            roc_year, month, day = int(raw[:3]), int(raw[3:5]), int(raw[5:])
+            try:
+                day_value = datetime(roc_year + 1911, month, day).date()
+            except ValueError:
+                continue
+            covered_years.add(day_value.year)
+            name = str(row.get("Name", ""))
+            description = str(row.get("Description", ""))
+            # 忽略「開始交易日」「最後交易日」等資訊列，只收錄明確休市/放假描述。
+            if "放假" in description or "市場無交易" in name or "市場無交易" in description:
+                parsed.append(day_value)
+
+        if year not in covered_years:
+            return None
+        result = set(parsed)
+        _TWSE_HOLIDAY_CACHE[year] = result
+        return result
+    except Exception as exc:
+        logger.warning("取得證交所休市行事曆失敗（%s）：%s", year, exc)
+        return None
+
+
+def validate_price_history(
+    df: pd.DataFrame, max_age_days: int = 14, as_of=None,
+    max_stale_trading_days: int = 7,
+) -> dict:
+    """檢查日線 OHLCV 與交易日新鮮度；週末/已知休市日不計入交易日延遲。"""
     required = {"Open", "High", "Low", "Close", "Volume"}
     missing_columns = sorted(required.difference(df.columns))
     if missing_columns:
@@ -695,11 +745,11 @@ def validate_price_history(df: pd.DataFrame, max_age_days: int = 14, as_of=None)
     if df.empty:
         raise ValueError("資料品質不合格：沒有任何價格資料")
 
+    if not isinstance(df.index, pd.DatetimeIndex):
+        raise ValueError("資料品質不合格：日期索引不是 DatetimeIndex")
     data = df.copy().sort_index()
     if data.index.has_duplicates:
         raise ValueError("資料品質不合格：交易日期重複")
-    if not isinstance(data.index, pd.DatetimeIndex):
-        raise ValueError("資料品質不合格：日期索引不是 DatetimeIndex")
 
     numeric = data[["Open", "High", "Low", "Close", "Volume"]].apply(
         pd.to_numeric, errors="coerce"
@@ -724,12 +774,38 @@ def validate_price_history(df: pd.DataFrame, max_age_days: int = 14, as_of=None)
     age_days = (reference_date - latest_date).days
     if age_days < 0:
         raise ValueError("資料品質不合格：最新交易日期晚於檢查日期")
-    if age_days > max_age_days:
-        raise ValueError(
-            f"資料已過期：最新資料 {latest_date.isoformat()}，距檢查日 {age_days} 天"
-        )
 
     warnings = []
+    years = set(range(latest_date.year, reference_date.year + 1))
+    holiday_sets = {year: _fetch_twse_holidays(year) for year in years}
+    calendar_verified = all(value is not None for value in holiday_sets.values())
+
+    if calendar_verified:
+        holidays = set().union(*holiday_sets.values())
+        trading_days_elapsed = sum(
+            1 for offset in range(1, age_days + 1)
+            if (latest_date + timedelta(days=offset)).weekday() < 5
+            and (latest_date + timedelta(days=offset)) not in holidays
+        )
+        if trading_days_elapsed > max_stale_trading_days:
+            raise ValueError(
+                f"資料已過期：最新資料 {latest_date.isoformat()}，"
+                f"之後已經過 {trading_days_elapsed} 個台股交易日"
+            )
+        calendar_status = "證交所行事曆"
+    else:
+        # 官方行事曆未能覆蓋日期時，不猜測國定假日；改用保守日曆天門檻。
+        if age_days > max_age_days:
+            raise ValueError(
+                f"資料已過期：最新資料 {latest_date.isoformat()}，距檢查日 {age_days} 天"
+            )
+        trading_days_elapsed = sum(
+            1 for offset in range(1, age_days + 1)
+            if (latest_date + timedelta(days=offset)).weekday() < 5
+        )
+        calendar_status = "週末規則（官方行事曆未確認）"
+        warnings.append("未能取得涵蓋資料日期的證交所行事曆；新鮮度採保守日曆天門檻")
+
     if missing_rows:
         warnings.append(f"{missing_rows} 筆紀錄含缺漏欄位")
     zero_volume_rows = int((clean["Volume"] == 0).sum())
@@ -739,6 +815,8 @@ def validate_price_history(df: pd.DataFrame, max_age_days: int = 14, as_of=None)
         "status": "注意" if warnings else "合格",
         "latest_date": latest_date.isoformat(),
         "age_days": age_days,
+        "age_trading_days": trading_days_elapsed,
+        "calendar_status": calendar_status,
         "warnings": warnings,
         "valid_rows": int(len(clean)),
         "missing_rows": missing_rows,
