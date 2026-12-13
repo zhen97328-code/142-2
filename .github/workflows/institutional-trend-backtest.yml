@@ -32,7 +32,7 @@ jobs:
       - name: Run point-in-time pilot backtest
         run: python scripts/backtest_institutional_trend.py
       - name: Upload backtest outputs
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: institutional-trend-pilot-backtest
           path: |
