@@ -129,23 +129,27 @@ def _fetch_day(market, day):
         params = {"type": "Daily", "sect": "EW", "date": roc, "id": "", "response": "json"}
         url = TPEX_URL
     last_error = None
-    for attempt in range(2):
+    for attempt in range(3):
         try:
-            response = requests.get(url, params=params, headers=HEADERS, timeout=15)
+            # Separate connect/read timeouts: tolerate a slow official endpoint
+            # without allowing one request to stall the entire backtest forever.
+            response = requests.get(url, params=params, headers=HEADERS, timeout=(8, 25))
             response.raise_for_status()
             payload = response.json()
             records = parse_twse_history(payload, day) if market == "上市" else parse_tpex_history(payload, day)
             result = {"ok": True, "records": records, "error": None}
             with _CACHE_LOCK:
-                _DAY_CACHE[key] = (now + _CACHE_TTL, result)
+                _DAY_CACHE[key] = (time.monotonic() + _CACHE_TTL, result)
             return result
         except Exception as exc:
             last_error = str(exc)
-            if attempt == 0:
-                time.sleep(0.35)
+            if attempt < 2:
+                time.sleep(0.5 * (2 ** attempt))
     result = {"ok": False, "records": {}, "error": last_error or "未知 API 錯誤"}
+    # Keep failures briefly only; a transient timeout should not poison later
+    # requests for the same market/date for five minutes.
     with _CACHE_LOCK:
-        _DAY_CACHE[key] = (now + 300, result)
+        _DAY_CACHE[key] = (time.monotonic() + 30, result)
     return result
 
 
