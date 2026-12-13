@@ -49,8 +49,16 @@ def _parse_date(value):
 
 
 def parse_twse_history(payload, requested_date):
-    if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
-        raise ValueError("TWSE 歷史資料格式不符")
+    if not isinstance(payload, dict):
+        raise ValueError(f"TWSE 回傳內容不是 JSON 物件：{type(payload).__name__}")
+    stat = str(payload.get("stat", "")).strip()
+    if stat != "OK":
+        # Non-trading days, unavailable reports and upstream messages do not
+        # share the normal T86 schema. Preserve the official status for diagnosis.
+        raise ValueError(f"TWSE T86 stat 非 OK：{stat or '缺少 stat 欄位'}")
+    if not isinstance(payload.get("fields"), list) or not isinstance(payload.get("data"), list):
+        keys = sorted(str(k) for k in payload.keys())
+        raise ValueError(f"TWSE T86 回傳結構不完整：keys={keys}")
     actual = _parse_date(payload.get("date"))
     if actual != requested_date:
         raise ValueError("TWSE 回傳日期與查詢日期不一致")
@@ -135,7 +143,31 @@ def _fetch_day(market, day):
             response = requests.get(url, params=params, headers=HEADERS, timeout=(8, 25))
             response.raise_for_status()
             payload = response.json()
-            records = parse_twse_history(payload, day) if market == "上市" else parse_tpex_history(payload, day)
+            if market == "上市":
+                try:
+                    records = parse_twse_history(payload, day)
+                except ValueError as primary_error:
+                    # Some historical T86 dates respond differently to the
+                    # default warrant filter. Retry once with ALL, but never
+                    # accept a response unless its date, schema and totals pass.
+                    if isinstance(payload, dict) and str(payload.get("stat", "")).strip() != "OK":
+                        fallback_params = dict(params)
+                        fallback_params["selectType"] = "ALL"
+                        fallback_response = requests.get(
+                            url, params=fallback_params, headers=HEADERS, timeout=(8, 25)
+                        )
+                        fallback_response.raise_for_status()
+                        fallback_payload = fallback_response.json()
+                        try:
+                            records = parse_twse_history(fallback_payload, day)
+                        except (ValueError, TypeError, KeyError) as fallback_error:
+                            raise ValueError(
+                                f"{primary_error}; selectType=ALL 備援亦失敗：{fallback_error}"
+                            ) from fallback_error
+                    else:
+                        raise
+            else:
+                records = parse_tpex_history(payload, day)
             result = {"ok": True, "records": records, "error": None}
             with _CACHE_LOCK:
                 _DAY_CACHE[key] = (time.monotonic() + _CACHE_TTL, result)
@@ -205,8 +237,16 @@ def summarize_trend(records_by_date, stock_code, windows=(5, 10, 20)):
             complete = len(sample) == window and all(v is not None for v in sample)
             result[f"{key}_{window}d_net"] = sum(sample) if complete else None
             result[f"{key}_{window}d_coverage"] = sum(v is not None for v in sample)
-    result["status"] = "合格" if stock_rows[0] is not None else "資料不足"
-    result["warnings"] = [] if result["status"] == "合格" else ["最新交易日缺少該股票法人資料"]
+    required_window = max(windows) if windows else len(dates)
+    required_coverage = result.get(f"total_{required_window}d_coverage", 0)
+    complete_stock_history = len(dates) >= required_window and required_coverage == required_window
+    result["status"] = "合格" if complete_stock_history else "資料不足"
+    if result["status"] == "合格":
+        result["warnings"] = []
+    else:
+        result["warnings"] = [
+            f"該股票法人資料完整度不足：{required_coverage}/{required_window} 個交易日"
+        ]
     return result
 
 
@@ -238,6 +278,8 @@ def fetch_institutional_trend(stock_code, market, days=20, end_date=None, sessio
                 errors.append(f"{day.isoformat()}：{day_result['error']}")
             elif day_result["records"]:
                 records_by_date[day] = day_result["records"]
+            else:
+                errors.append(f"{day.isoformat()}：官方 API 回傳成功但沒有可驗證的法人資料列")
     else:
         cursor = end
         calendar_days = 0
@@ -253,10 +295,13 @@ def fetch_institutional_trend(stock_code, market, days=20, end_date=None, sessio
     summary = summarize_trend(records_by_date, stock_code)
     if errors:
         summary["status"] = "資料不足"
-        summary["warnings"] = ["歷史 API 有日期查詢失敗，無法確認交易日完整性"] + errors[:3]
+        summary["warnings"] = ["歷史 API 有日期查詢失敗或無有效資料列，無法確認交易日完整性"] + errors[:5]
     elif len(records_by_date) < requested:
         summary["status"] = "資料不足"
-        summary["warnings"] = [f"只取得 {len(records_by_date)} 個交易日，未達需求 {requested} 日"]
+        summary["warnings"] = [f"只取得 {len(records_by_date)} 個市場交易日，未達需求 {requested} 日"]
+    elif summary.get("status") != "合格":
+        summary["status"] = "資料不足"
+        summary["warnings"] = summary.get("warnings") or ["個股法人資料完整度不足"]
     summary["market"] = market
     summary["requested_sessions"] = requested
     summary["market_sessions"] = len(records_by_date)
