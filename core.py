@@ -686,7 +686,7 @@ def get_candidate_pool(mode: str, top_n: int) -> list[tuple[str, str]]:
     return list(merged.items())
 
 
-def validate_price_history(df: pd.DataFrame, max_age_days: int = 10, as_of=None) -> dict:
+def validate_price_history(df: pd.DataFrame, max_age_days: int = 14, as_of=None) -> dict:
     """檢查掃描用日線資料的新鮮度與 OHLCV 合理性；不合格資料不得進入評分。"""
     required = {"Open", "High", "Low", "Close", "Volume"}
     missing_columns = sorted(required.difference(df.columns))
