@@ -125,7 +125,7 @@ class PriceHistoryQualityTests(unittest.TestCase):
 
     def test_duplicate_dates_are_rejected(self):
         data = sample_prices()
-        data.index = list(data.index[:-1]) + [data.index[-2]]
+        data.index = pd.DatetimeIndex(list(data.index[:-1]) + [data.index[-2]])
         with self.assertRaisesRegex(ValueError, "日期重複"):
             core.validate_price_history(data, as_of="2026-02-20")
 
