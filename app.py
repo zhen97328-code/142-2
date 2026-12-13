@@ -150,6 +150,19 @@ def render_stock(code: str, name: str | None, mult: float) -> bool:
     freshness = "最新交易日資料" if a["latest_date"] == datetime.now(core.TZ).strftime("%Y-%m-%d") else "非當日資料，請勿視為即時行情"
     st.caption(f"資料來源：Yahoo Finance（{symbol}）｜資料日期：{a['latest_date']}｜資料狀態：{freshness}｜近一月放量收紅訊號：{len(a['recent_large_buy'])} 次")
 
+    with st.expander("三大法人籌碼（官方日報）"):
+        inst = core.institutional.fetch_institutional_snapshot(code)
+        if inst.get("status") == "合格":
+            st.caption(f"資料日期：{inst['date']}｜市場：{inst['market']}｜來源：{inst['source']}｜單位：股")
+            st.dataframe(pd.DataFrame([{
+                "外資（不含外資自營商）": inst["foreign_net"],
+                "投信": inst["trust_net"],
+                "自營商": inst["dealer_net"],
+                "三大法人合計": inst["total_net"],
+            }]), hide_index=True)
+        else:
+            st.warning("法人資料目前不可用：" + "；".join(inst.get("warnings", ["沒有可驗證的資料"])))
+
     st.plotly_chart(
         make_chart(a, mult),
         config={"displayModeBar": False, "scrollZoom": False, "doubleClick": False},
@@ -214,6 +227,10 @@ def scan_table(df: pd.DataFrame) -> pd.DataFrame:
             "data_quality": "資料品質", "data_age_days": "資料距今天數",
             "data_age_trading_days": "經過交易日數", "data_calendar_status": "行事曆依據",
             "data_warnings": "品質提醒",
+            "institutional_status": "法人資料狀態", "institutional_date": "法人資料日期",
+            "foreign_net": "外資買賣超(股)", "trust_net": "投信買賣超(股)",
+            "dealer_net": "自營商買賣超(股)", "institutional_total_net": "法人合計(股)",
+            "institutional_score": "法人分數",
         }
     )
 
