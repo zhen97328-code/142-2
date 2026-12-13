@@ -1,0 +1,97 @@
+"""Tests for historical institutional trend parsing and completeness."""
+import unittest
+from datetime import date, timedelta
+
+import institutional_history as history
+
+
+class HistoricalInstitutionalTests(unittest.TestCase):
+    def test_twse_history_parser_checks_date_and_total(self):
+        fields = [
+            "證券代號", "外陸資買賣超股數(不含外資自營商)",
+            "投信買賣超股數", "自營商買賣超股數", "三大法人買賣超股數",
+        ]
+        payload = {
+            "date": "20261211",
+            "fields": fields,
+            "data": [["2330", "1,000", "200", "-100", "1,100"]],
+        }
+        parsed = history.parse_twse_history(payload, date(2026, 12, 11))
+        self.assertEqual(parsed["2330"]["total"], 1100)
+        with self.assertRaises(ValueError):
+            history.parse_twse_history(payload, date(2026, 12, 10))
+
+    def test_twse_history_rejects_inconsistent_total(self):
+        fields = [
+            "證券代號", "外陸資買賣超股數(不含外資自營商)",
+            "投信買賣超股數", "自營商買賣超股數", "三大法人買賣超股數",
+        ]
+        payload = {
+            "date": "20261211", "fields": fields,
+            "data": [["2330", "100", "100", "100", "999"]],
+        }
+        self.assertEqual(history.parse_twse_history(payload, date(2026, 12, 11)), {})
+
+    def test_tpex_history_uses_positions_and_accounting_identities(self):
+        row = ["2330"] + ["0"] * 23
+        row[4] = "1,000"
+        row[13] = "200"
+        row[16] = "50"
+        row[19] = "150"
+        row[22] = "200"
+        row[23] = "1,400"
+        payload = {
+            "date": "20261211", "stat": "ok",
+            "tables": [{"data": [row]}],
+        }
+        parsed = history.parse_tpex_history(payload, date(2026, 12, 11))
+        self.assertEqual(parsed["2330"], {
+            "foreign": 1000, "trust": 200, "dealer": 200, "total": 1400,
+        })
+
+    def test_tpex_history_rejects_accounting_mismatch(self):
+        row = ["2330"] + ["0"] * 23
+        row[4] = "100"
+        row[13] = "0"
+        row[16] = "10"
+        row[19] = "20"
+        row[22] = "25"
+        row[23] = "125"
+        payload = {"date": "20261211", "stat": "ok", "tables": [{"data": [row]}]}
+        self.assertEqual(history.parse_tpex_history(payload, date(2026, 12, 11)), {})
+
+    def test_streak_stops_at_zero_negative_or_missing(self):
+        self.assertEqual(history._streak([5, 3, 1, 0, 8]), 3)
+        self.assertEqual(history._streak([5, 3, -1, 8]), 2)
+        self.assertEqual(history._streak([5, None, 8]), 1)
+
+    def test_window_totals_require_full_coverage(self):
+        base = date(2026, 12, 11)
+        data = {}
+        for offset in range(5):
+            day = base - timedelta(days=offset)
+            data[day] = {"2330": {
+                "foreign": 10, "trust": 2, "dealer": 3, "total": 15,
+            }}
+        result = history.summarize_trend(data, "2330")
+        self.assertEqual(result["total_5d_net"], 75)
+        self.assertEqual(result["total_5d_coverage"], 5)
+        self.assertIsNone(result["total_10d_net"])
+        self.assertEqual(result["total_10d_coverage"], 5)
+
+    def test_missing_stock_day_is_not_zero_and_breaks_streak(self):
+        newest = date(2026, 12, 11)
+        previous = newest - timedelta(days=1)
+        data = {
+            newest: {},
+            previous: {"2330": {"foreign": 100, "trust": 0, "dealer": 0, "total": 100}},
+        }
+        result = history.summarize_trend(data, "2330")
+        self.assertEqual(result["foreign_streak"], 0)
+        self.assertEqual(result["status"], "資料不足")
+        self.assertEqual(result["foreign_5d_coverage"], 1)
+        self.assertIsNone(result["foreign_5d_net"])
+
+
+if __name__ == "__main__":
+    unittest.main()
