@@ -66,7 +66,9 @@ def technical_score(data):
         score += 3
     elif vol_ratio > 1.2 and latest_close > latest_open:
         score += 1
-    recent_surge = ((volume > volume.rolling(20).mean() * 2.0) & (close > opn)).iloc[-21:-1].sum()
+    surge_mask = (volume > volume.rolling(20).mean() * 2.0) & (close > opn)
+    recent_cutoff = _date_index(data)[-1] - pd.Timedelta(days=30)
+    recent_surge = int(surge_mask[_date_index(data) >= recent_cutoff].sum())
     score += min(int(recent_surge), 2)
     prev_high = high.iloc[-11:-1].max()
     if latest_close >= prev_high * 0.98:
