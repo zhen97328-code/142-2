@@ -1,0 +1,237 @@
+"""Exploratory point-in-time backtest for institutional trend features.
+
+This is a pilot comparison, not a production performance claim. It uses a
+fixed, disclosed sample of liquid Taiwan equities and never changes live
+ranking weights. Historical institutional data is validated by
+institutional_history before it can affect a shadow score.
+"""
+from __future__ import annotations
+
+import json
+import logging
+from datetime import datetime, timedelta
+from pathlib import Path
+import sys
+
+import pandas as pd
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import core
+import institutional_history as history
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+
+SAMPLE = [
+    ("2330", "台積電", "上市"),
+    ("2317", "鴻海", "上市"),
+    ("2454", "聯發科", "上市"),
+    ("2881", "富邦金", "上市"),
+    ("6488", "環球晶", "上櫃"),
+    ("5274", "信驊", "上櫃"),
+    ("8299", "群聯", "上櫃"),
+    ("3105", "穩懋", "上櫃"),
+]
+FORWARD_WINDOWS = (5, 10, 20)
+
+
+def _date_index(df):
+    index = pd.DatetimeIndex(df.index)
+    if index.tz is not None:
+        index = index.tz_localize(None)
+    return index.normalize()
+
+
+def technical_score(data):
+    """Reproduce the current technical score components at a historical date."""
+    close = data["Close"].astype(float)
+    high = data["High"].astype(float)
+    opn = data["Open"].astype(float)
+    volume = data["Volume"].astype(float)
+    if len(data) < 25:
+        return None
+    ma5 = close.rolling(5).mean().iloc[-1]
+    ma20 = close.rolling(20).mean().iloc[-1]
+    vol20 = volume.rolling(20).mean().iloc[-1]
+    if pd.isna(ma5) or pd.isna(ma20) or pd.isna(vol20) or vol20 <= 0:
+        return None
+    latest_close = close.iloc[-1]
+    latest_open = opn.iloc[-1]
+    latest_vol = volume.iloc[-1]
+    vol_ratio = latest_vol / vol20
+    score = 0
+    if latest_close > ma20 and ma5 > ma20:
+        score += 2
+    if latest_vol > vol20 * 2.0 and latest_close > latest_open:
+        score += 3
+    elif vol_ratio > 1.2 and latest_close > latest_open:
+        score += 1
+    recent_surge = ((volume > volume.rolling(20).mean() * 2.0) & (close > opn)).iloc[-21:-1].sum()
+    score += min(int(recent_surge), 2)
+    prev_high = high.iloc[-11:-1].max()
+    if latest_close >= prev_high * 0.98:
+        score += 1
+    gap = (latest_close / ma20 - 1) * 100
+    if gap > 12:
+        score -= 1
+    return {"score": score, "vol20": float(vol20), "close": float(latest_close)}
+
+
+def daily_institutional_score(total_net, vol20):
+    ratio = total_net / vol20 if vol20 > 0 else 0.0
+    if ratio >= 0.05:
+        return 2
+    if ratio > 0:
+        return 1
+    if ratio < -0.05:
+        return -1
+    return 0
+
+
+def trend_shadow_score(trend, vol20):
+    """Bounded experimental score; cumulative 20-session flow normalized by volume."""
+    total = trend.get("total_20d_net")
+    if total is None or trend.get("total_20d_coverage") != 20 or vol20 <= 0:
+        return None
+    ratio = total / (vol20 * 20)
+    if ratio >= 0.05:
+        return 2
+    if ratio > 0:
+        return 1
+    if ratio <= -0.05:
+        return -1
+    return 0
+
+
+def forward_returns(data, signal_date):
+    dates = _date_index(data)
+    signal_positions = [i for i, d in enumerate(dates) if d.date() == signal_date]
+    if not signal_positions:
+        return None
+    pos = signal_positions[-1]
+    base = float(data["Close"].iloc[pos])
+    out = {}
+    for window in FORWARD_WINDOWS:
+        future_pos = pos + window
+        if future_pos >= len(data) or base <= 0:
+            out[f"ret_{window}d"] = None
+        else:
+            out[f"ret_{window}d"] = float(data["Close"].iloc[future_pos]) / base - 1
+    return out
+
+
+def _signal_dates(frames):
+    available = None
+    for frame in frames:
+        dates = set(_date_index(frame).date)
+        available = dates if available is None else available.intersection(dates)
+    ordered = sorted(available or [])
+    if len(ordered) < 70:
+        raise RuntimeError("樣本共同歷史交易日不足 70 日，無法進行多期回測")
+    # Three non-overlapping-ish historical snapshots; each has 20-session lookback.
+    return [ordered[-61], ordered[-41], ordered[-21]]
+
+
+def run_backtest():
+    start = (datetime.now(core.TZ) - timedelta(days=240)).strftime("%Y-%m-%d")
+    frames = {}
+    symbols = {}
+    for code, name, market in SAMPLE:
+        logging.info("下載 %s %s 歷史股價", code, name)
+        frame, symbol = core.fetch_tw_stock_df(code, start)
+        if frame.empty or symbol is None:
+            logging.warning("%s 股價資料不可用，略過", code)
+            continue
+        if isinstance(frame.columns, pd.MultiIndex):
+            frame.columns = frame.columns.get_level_values(0)
+        frames[code] = frame.sort_index()
+        symbols[code] = (name, market, symbol)
+
+    if len(frames) < 6:
+        raise RuntimeError(f"可用股票樣本只有 {len(frames)} 檔，至少需要 6 檔")
+    dates = _signal_dates(list(frames.values()))
+    logging.info("回測訊號日期：%s", ", ".join(str(d) for d in dates))
+
+    observations = []
+    trend_cache = {}
+    for code, frame in frames.items():
+        name, market, symbol = symbols[code]
+        index_dates = _date_index(frame)
+        for signal_date in dates:
+            positions = [i for i, d in enumerate(index_dates) if d.date() == signal_date]
+            if not positions:
+                continue
+            pos = positions[-1]
+            history_frame = frame.iloc[:pos + 1].copy()
+            technical = technical_score(history_frame)
+            returns = forward_returns(frame, signal_date)
+            if technical is None or returns is None:
+                continue
+            cache_key = (market, signal_date)
+            if cache_key not in trend_cache:
+                trend_cache[cache_key] = {}
+            if code not in trend_cache[cache_key]:
+                trend_cache[cache_key][code] = history.fetch_institutional_trend(
+                    code, market, days=20, end_date=signal_date
+                )
+            trend = trend_cache[cache_key][code]
+            if trend.get("status") != "合格" or trend.get("market_sessions") != 20:
+                logging.warning("%s %s 法人歷史資料不足：%s", code, signal_date, trend.get("warnings"))
+                continue
+            latest_day = history._parse_date(trend.get("latest_date"))
+            latest_record = history._fetch_day(market, latest_day)["records"].get(code)
+            if not latest_record:
+                logging.warning("%s %s 缺少最新法人資料", code, signal_date)
+                continue
+            old_inst_score = daily_institutional_score(latest_record["total"], technical["vol20"])
+            shadow_score = trend_shadow_score(trend, technical["vol20"])
+            if shadow_score is None:
+                logging.warning("%s %s 20 日法人資料 coverage 不完整", code, signal_date)
+                continue
+            base_score = technical["score"] + old_inst_score
+            observations.append({
+                "date": signal_date.isoformat(), "code": code, "name": name,
+                "market": market, "symbol": symbol,
+                "baseline_score": base_score,
+                "trend_score": shadow_score,
+                "trend_adjusted_score": base_score + shadow_score,
+                "total_20d_net": trend.get("total_20d_net"),
+                "total_20d_coverage": trend.get("total_20d_coverage"),
+                **returns,
+            })
+
+    if not observations:
+        raise RuntimeError("沒有取得可用的完整樣本，回測中止，不產生虛假的績效結論")
+    detail = pd.DataFrame(observations)
+    detail_path = Path("institutional_trend_backtest_detail.csv")
+    detail.to_csv(detail_path, index=False, encoding="utf-8-sig")
+
+    summary = []
+    for signal_date, group in detail.groupby("date"):
+        for strategy, score_col in (
+            ("原始分數", "baseline_score"),
+            ("加入法人趨勢影子分數", "trend_adjusted_score"),
+        ):
+            selected = group.sort_values([score_col, "code"], ascending=[False, True]).head(3)
+            row = {"date": signal_date, "strategy": strategy, "selected": ",".join(selected["code"])}
+            for window in FORWARD_WINDOWS:
+                values = selected[f"ret_{window}d"].dropna()
+                row[f"avg_ret_{window}d"] = float(values.mean()) if len(values) else None
+                row[f"positive_rate_{window}d"] = float((values > 0).mean()) if len(values) else None
+                row[f"sample_count_{window}d"] = int(len(values))
+            summary.append(row)
+
+    summary_df = pd.DataFrame(summary)
+    summary_path = Path("institutional_trend_backtest_summary.csv")
+    summary_df.to_csv(summary_path, index=False, encoding="utf-8-sig")
+    print("BACKTEST_SAMPLE_STOCKS:", len(frames))
+    print("BACKTEST_SIGNAL_DATES:", [str(d) for d in dates])
+    print("BACKTEST_OBSERVATIONS:", len(detail))
+    print("BACKTEST_SUMMARY:")
+    print(summary_df.to_string(index=False))
+    print("DETAIL_FILE:", detail_path)
+    print("SUMMARY_FILE:", summary_path)
+
+
+if __name__ == "__main__":
+    run_backtest()
