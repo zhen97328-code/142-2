@@ -88,14 +88,14 @@ class ScanDiagnosticsTests(unittest.TestCase):
 class PriceHistoryQualityTests(unittest.TestCase):
     def test_valid_history_returns_quality_metadata(self):
         data = sample_prices()
-        result = core.validate_price_history(data, as_of="2026-02-20")
+        result = core.validate_price_history(data, as_of=data.index[-1])
         self.assertEqual(result["status"], "合格")
         self.assertEqual(result["age_days"], 0)
         self.assertEqual(result["valid_rows"], 30)
 
     def test_stale_history_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "資料已過期"):
-            core.validate_price_history(sample_prices(), as_of="2026-02-20")
+            core.validate_price_history(sample_prices(), as_of="2026-03-01")
 
     def test_invalid_ohlc_relationship_is_rejected(self):
         data = sample_prices()
