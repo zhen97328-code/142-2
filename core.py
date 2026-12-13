@@ -732,20 +732,31 @@ def score_stock(code: str, name: str, multiplier: float):
 
 
 def scan_pool(pool, multiplier: float, workers: int = 6) -> pd.DataFrame:
+    """掃描候選清單，並在 DataFrame.attrs 保留成功/排除/錯誤數量供 UI 揭露。"""
     def work(item):
         code, name = item
         try:
-            return score_stock(code, name, multiplier)
-        except Exception as e:
-            logger.warning("%s 掃描失敗：%s", code, e)
-            return None
+            result = score_stock(code, name, multiplier)
+            return result, "qualified" if result is not None else "excluded"
+        except Exception as exc:
+            logger.warning("%s 掃描失敗：%s", code, exc)
+            return None, "error"
 
-    with ThreadPoolExecutor(max_workers=workers) as ex:
-        results = [r for r in ex.map(work, pool) if r]
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        outcomes = list(executor.map(work, pool))
+
+    results = [result for result, status in outcomes if result is not None]
+    stats = {
+        "requested": len(pool),
+        "qualified": len(results),
+        "excluded": sum(status == "excluded" for _, status in outcomes),
+        "errors": sum(status == "error" for _, status in outcomes),
+    }
     df = pd.DataFrame(results)
-    if df.empty:
-        return df
-    return df.sort_values(["score", "vol_ratio"], ascending=False).reset_index(drop=True)
+    if not df.empty:
+        df = df.sort_values(["score", "vol_ratio"], ascending=False).reset_index(drop=True)
+    df.attrs["scan_stats"] = stats
+    return df
 
 
 # ============================================================
