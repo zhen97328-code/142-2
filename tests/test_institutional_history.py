@@ -124,9 +124,9 @@ class HistoricalInstitutionalTests(unittest.TestCase):
         with patch.object(history.requests, "get",
                           side_effect=[history.requests.Timeout("timeout"),
                                        history.requests.Timeout("timeout"),
-                                       FakeResponse()]) as mocked, \\
-             patch.object(history.time, "sleep"):
-            result = history._fetch_day("上市", day)
+                                       FakeResponse()]) as mocked:
+            with patch.object(history.time, "sleep"):
+                result = history._fetch_day("上市", day)
 
         self.assertTrue(result["ok"])
         self.assertEqual(result["records"]["2330"]["total"], 150)
