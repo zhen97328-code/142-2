@@ -6,6 +6,9 @@ on:
       - improve-data-quality-phase1
     paths:
       - "scripts/backtest_institutional_trend.py"
+      - "institutional_history.py"
+      - "core.py"
+      - "tests/test_institutional_history.py"
       - "tests/test_institutional_trend_backtest.py"
       - ".github/workflows/institutional-trend-backtest.yml"
   workflow_dispatch:
