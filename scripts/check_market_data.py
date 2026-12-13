@@ -48,7 +48,7 @@ def roc_date_to_iso(value: object) -> str | None:
 
 
 def check_source(source: dict) -> bool:
-    print(f"\\n[{source['name']}] {source['url']}")
+    print(f"\n[{source['name']}] {source['url']}")
     request = urllib.request.Request(
         source["url"],
         headers={"User-Agent": "142-2-market-data-smoke-test/1.0"},
@@ -111,9 +111,9 @@ def check_source(source: dict) -> bool:
 def main() -> int:
     results = [check_source(source) for source in SOURCES]
     if all(results):
-        print("\\nLIVE MARKET DATA CHECK: PASS (both markets)")
+        print("\nLIVE MARKET DATA CHECK: PASS (both markets)")
         return 0
-    print("\\nLIVE MARKET DATA CHECK: FAIL (see source diagnostics above)")
+    print("\nLIVE MARKET DATA CHECK: FAIL (see source diagnostics above)")
     return 1
 
 
