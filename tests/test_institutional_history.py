@@ -1,6 +1,7 @@
 """Tests for historical institutional trend parsing and completeness."""
 import unittest
 from datetime import date, timedelta
+from unittest.mock import patch
 
 import institutional_history as history
 
@@ -78,6 +79,28 @@ class HistoricalInstitutionalTests(unittest.TestCase):
         self.assertEqual(result["total_5d_coverage"], 5)
         self.assertIsNone(result["total_10d_net"])
         self.assertEqual(result["total_10d_coverage"], 5)
+
+    def test_fetch_trend_uses_supplied_exchange_sessions_only(self):
+        days = [date(2026, 12, 11) - timedelta(days=i) for i in (0, 1, 2, 3, 4)]
+        calls = []
+
+        def fake_fetch(market, day):
+            calls.append(day)
+            return {"ok": True, "records": {"2330": {
+                "foreign": 10, "trust": 2, "dealer": 3, "total": 15,
+            }}, "error": None}
+
+        with patch.object(history, "_fetch_day", side_effect=fake_fetch):
+            result = history.fetch_institutional_trend(
+                "2330", "上市", days=5, end_date=days[0],
+                session_dates=days,
+            )
+
+        self.assertEqual(calls, days)
+        self.assertEqual(result["market_sessions"], 5)
+        self.assertEqual(result["requested_sessions"], 5)
+        self.assertEqual(result["total_5d_net"], 75)
+        self.assertEqual(result["status"], "合格")
 
     def test_missing_stock_day_is_not_zero_and_breaks_streak(self):
         newest = date(2026, 12, 11)
