@@ -91,7 +91,27 @@ class PriceHistoryQualityTests(unittest.TestCase):
         result = core.validate_price_history(data, as_of=data.index[-1])
         self.assertEqual(result["status"], "合格")
         self.assertEqual(result["age_days"], 0)
+        self.assertEqual(result["age_trading_days"], 0)
         self.assertEqual(result["valid_rows"], 30)
+
+    def test_weekend_does_not_count_as_trading_day_delay(self):
+        from unittest.mock import patch
+        data = sample_prices()
+        data.index = data.index[:-1].append(pd.DatetimeIndex([pd.Timestamp("2026-03-06")]))
+        with patch.object(core, "_fetch_twse_holidays", return_value=set()):
+            result = core.validate_price_history(data, as_of="2026-03-08")
+        self.assertEqual(result["age_days"], 2)
+        self.assertEqual(result["age_trading_days"], 0)
+        self.assertEqual(result["calendar_status"], "證交所行事曆")
+
+    def test_exchange_holiday_is_excluded_from_trading_day_age(self):
+        from unittest.mock import patch
+        data = sample_prices()
+        data.index = data.index[:-1].append(pd.DatetimeIndex([pd.Timestamp("2026-03-06")]))
+        holiday = pd.Timestamp("2026-03-09").date()
+        with patch.object(core, "_fetch_twse_holidays", return_value={holiday}):
+            result = core.validate_price_history(data, as_of="2026-03-09")
+        self.assertEqual(result["age_trading_days"], 0)
 
     def test_stale_history_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "資料已過期"):
