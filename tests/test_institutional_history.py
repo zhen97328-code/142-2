@@ -113,6 +113,7 @@ class HistoricalInstitutionalTests(unittest.TestCase):
 
             def json(self):
                 return {
+                    "stat": "OK",
                     "date": "20261211",
                     "fields": [
                         "證券代號", "外陸資買賣超股數(不含外資自營商)",
