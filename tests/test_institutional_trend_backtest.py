@@ -14,13 +14,13 @@ from scripts.backtest_institutional_trend import (
 
 class InstitutionalTrendBacktestTests(unittest.TestCase):
     def test_daily_score_uses_same_single_day_thresholds(self):
-        self.assertEqual(daily_institutional_score(50000, 1_000_000), 1)
+        self.assertEqual(daily_institutional_score(40000, 1_000_000), 1)
         self.assertEqual(daily_institutional_score(500000, 1_000_000), 2)
         self.assertEqual(daily_institutional_score(-100000, 1_000_000), -1)
         self.assertEqual(daily_institutional_score(-10000, 1_000_000), 0)
 
     def test_trend_shadow_score_requires_complete_20_day_coverage(self):
-        trend = {"total_20d_net": 1_000_000, "total_20d_coverage": 20}
+        trend = {"total_20d_net": 800_000, "total_20d_coverage": 20}
         self.assertEqual(trend_shadow_score(trend, 1_000_000), 2)
         trend["total_20d_coverage"] = 19
         self.assertIsNone(trend_shadow_score(trend, 1_000_000))
