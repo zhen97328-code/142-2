@@ -17,6 +17,7 @@ import requests
 import yfinance as yf
 
 import institutional
+from market_calendar import get_known_market_closures, parse_twse_holiday_rows
 
 logger = logging.getLogger("stockapp")
 
@@ -693,7 +694,7 @@ _TWSE_HOLIDAY_CACHE: dict[int, set] = {}
 
 
 def _fetch_twse_holidays(year: int):
-    """讀取證交所 OpenAPI 年度休市資料；無法確認年份時回傳 None。"""
+    """讀取證交所年度休市資料；年份未被官方資料涵蓋時回傳 None。"""
     if year in _TWSE_HOLIDAY_CACHE:
         return _TWSE_HOLIDAY_CACHE[year]
     try:
@@ -703,31 +704,9 @@ def _fetch_twse_holidays(year: int):
             timeout=8,
         )
         response.raise_for_status()
-        rows = response.json()
-        if not isinstance(rows, list) or not rows:
+        result = parse_twse_holiday_rows(response.json(), year)
+        if result is None:
             return None
-
-        parsed = []
-        covered_years = set()
-        for row in rows:
-            raw = str(row.get("Date", "")).strip()
-            if len(raw) != 7 or not raw.isdigit():
-                continue
-            roc_year, month, day = int(raw[:3]), int(raw[3:5]), int(raw[5:])
-            try:
-                day_value = datetime(roc_year + 1911, month, day).date()
-            except ValueError:
-                continue
-            covered_years.add(day_value.year)
-            name = str(row.get("Name", ""))
-            description = str(row.get("Description", ""))
-            # 忽略「開始交易日」「最後交易日」等資訊列，只收錄明確休市/放假描述。
-            if "放假" in description or "市場無交易" in name or "市場無交易" in description:
-                parsed.append(day_value)
-
-        if year not in covered_years:
-            return None
-        result = set(parsed)
         _TWSE_HOLIDAY_CACHE[year] = result
         return result
     except Exception as exc:
@@ -780,10 +759,11 @@ def validate_price_history(
     warnings = []
     years = set(range(latest_date.year, reference_date.year + 1))
     holiday_sets = ({year: _fetch_twse_holidays(year) for year in years} if age_days else {})
+    known_closures = set().union(*(get_known_market_closures(year) for year in years)) if years else set()
     calendar_verified = age_days == 0 or all(value is not None for value in holiday_sets.values())
 
     if calendar_verified:
-        holidays = set().union(*holiday_sets.values()) if holiday_sets else set()
+        holidays = (set().union(*holiday_sets.values()) if holiday_sets else set()) | known_closures
         trading_days_elapsed = sum(
             1 for offset in range(1, age_days + 1)
             if (latest_date + timedelta(days=offset)).weekday() < 5
@@ -804,6 +784,7 @@ def validate_price_history(
         trading_days_elapsed = sum(
             1 for offset in range(1, age_days + 1)
             if (latest_date + timedelta(days=offset)).weekday() < 5
+            and (latest_date + timedelta(days=offset)) not in known_closures
         )
         calendar_status = "週末規則（官方行事曆未確認）"
         warnings.append("未能取得涵蓋資料日期的證交所行事曆；新鮮度採保守日曆天門檻")

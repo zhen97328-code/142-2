@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import core
 import institutional_history as history
+from market_calendar import filter_market_frame
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
@@ -147,7 +148,15 @@ def run_backtest():
             continue
         if isinstance(frame.columns, pd.MultiIndex):
             frame.columns = frame.columns.get_level_values(0)
-        frames[code] = frame.sort_index()
+        raw_rows = len(frame)
+        frame = filter_market_frame(frame.sort_index())
+        removed_rows = raw_rows - len(frame)
+        if removed_rows:
+            logging.info("%s 已排除 %s 筆週末/已確認休市日資料列", code, removed_rows)
+        if len(frame) < 25:
+            logging.warning("%s 排除休市資料後，價格歷史不足 25 筆，略過", code)
+            continue
+        frames[code] = frame
         symbols[code] = (name, market, symbol)
 
     if len(frames) < 6:
@@ -174,8 +183,9 @@ def run_backtest():
             if cache_key not in trend_cache:
                 trend_cache[cache_key] = {}
             if code not in trend_cache[cache_key]:
-                # Use this stock's actual historical exchange sessions, not weekdays.
-                stock_sessions = [d.date() for d in index_dates[:pos + 1][-20:]]
+                # Pass the full point-in-time index; the calendar helper removes
+                # emergency closures first, then takes the newest 20 real sessions.
+                stock_sessions = [d.date() for d in index_dates[:pos + 1]]
                 trend_cache[cache_key][code] = history.fetch_institutional_trend(
                     code, market, days=20, end_date=signal_date,
                     session_dates=stock_sessions,

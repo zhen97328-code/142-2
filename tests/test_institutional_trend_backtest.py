@@ -4,6 +4,7 @@ from datetime import date
 
 import pandas as pd
 
+from market_calendar import filter_market_frame
 from scripts.backtest_institutional_trend import (
     daily_institutional_score,
     forward_returns,
@@ -38,6 +39,19 @@ class InstitutionalTrendBacktestTests(unittest.TestCase):
         self.assertAlmostEqual(result["ret_5d"], 0.05)
         self.assertAlmostEqual(result["ret_10d"], 0.10)
         self.assertAlmostEqual(result["ret_20d"], 0.20)
+
+    def test_backtest_price_history_excludes_confirmed_market_closures(self):
+        index = pd.to_datetime([
+            "2026-10-22", "2026-10-23", "2026-10-26", "2026-10-27",
+        ])
+        data = pd.DataFrame({"Close": [100, 999, 998, 101]}, index=index)
+        filtered = filter_market_frame(data)
+        self.assertEqual(
+            [day.strftime("%Y-%m-%d") for day in filtered.index],
+            ["2026-10-22", "2026-10-27"],
+        )
+        self.assertNotIn(999, filtered["Close"].tolist())
+        self.assertNotIn(998, filtered["Close"].tolist())
 
     def test_technical_score_needs_minimum_history(self):
         index = pd.bdate_range("2026-01-01", periods=19)

@@ -103,6 +103,35 @@ class HistoricalInstitutionalTests(unittest.TestCase):
         self.assertEqual(result["total_5d_net"], 75)
         self.assertEqual(result["status"], "合格")
 
+    def test_fetch_trend_skips_confirmed_typhoon_closure_and_refills_window(self):
+        sessions = [
+            date(2026, 10, 28), date(2026, 10, 27), date(2026, 10, 26),
+            date(2026, 10, 23), date(2026, 10, 22), date(2026, 10, 21),
+            date(2026, 10, 20), date(2026, 10, 19),
+        ]
+        calls = []
+
+        def fake_fetch(market, day):
+            calls.append(day)
+            return {"ok": True, "records": {"2330": {
+                "foreign": 10, "trust": 2, "dealer": 3, "total": 15,
+            }}, "error": None}
+
+        with patch.object(history, "_fetch_day", side_effect=fake_fetch):
+            result = history.fetch_institutional_trend(
+                "2330", "上市", days=5, end_date=date(2026, 10, 28),
+                session_dates=sessions,
+            )
+
+        self.assertEqual(calls, [
+            date(2026, 10, 28), date(2026, 10, 27), date(2026, 10, 22),
+            date(2026, 10, 21), date(2026, 10, 20),
+        ])
+        self.assertNotIn(date(2026, 10, 23), calls)
+        self.assertNotIn(date(2026, 10, 26), calls)
+        self.assertEqual(result["market_sessions"], 5)
+        self.assertEqual(result["status"], "合格")
+
     def test_fetch_day_retries_transient_timeout_then_succeeds(self):
         day = date(2026, 12, 11)
         history.clear_history_cache()

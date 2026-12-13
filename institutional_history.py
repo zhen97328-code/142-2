@@ -12,6 +12,8 @@ from zoneinfo import ZoneInfo
 
 import requests
 
+from market_calendar import filter_session_dates
+
 TZ = ZoneInfo("Asia/Taipei")
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 TWSE_URL = "https://www.twse.com.tw/rwd/zh/fund/T86"
@@ -264,14 +266,10 @@ def fetch_institutional_trend(stock_code, market, days=20, end_date=None, sessio
     records_by_date = {}
     errors = []
     if session_dates is not None:
-        # Backtests supply actual exchange sessions from the stock's own OHLC
-        # history, so weekends and exchange holidays are never queried as sessions.
-        target_dates = []
-        for value in session_dates:
-            parsed = value if isinstance(value, date) else _parse_date(value)
-            if parsed and parsed <= end and parsed not in target_dates:
-                target_dates.append(parsed)
-        target_dates = sorted(target_dates, reverse=True)[:requested]
+        # Backtests supply the complete price-history index up to the signal date.
+        # Filter weekends and verified closure dates before choosing the newest N
+        # sessions, so an emergency closure never consumes one of the 20 slots.
+        target_dates = filter_session_dates(session_dates, end=end, limit=requested)
         for day in target_dates:
             day_result = _fetch_day(market, day)
             if not day_result["ok"]:

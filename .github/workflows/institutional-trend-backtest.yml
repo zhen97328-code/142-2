@@ -7,8 +7,10 @@ on:
     paths:
       - "scripts/backtest_institutional_trend.py"
       - "institutional_history.py"
+      - "market_calendar.py"
       - "core.py"
       - "tests/test_institutional_history.py"
+      - "tests/test_market_calendar.py"
       - "tests/test_institutional_trend_backtest.py"
       - ".github/workflows/institutional-trend-backtest.yml"
   workflow_dispatch:
