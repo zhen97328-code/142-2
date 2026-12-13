@@ -317,24 +317,36 @@ def fetch_tw_stock_df(stock_code: str, start_date: str):
 
 
 def compute_technical_analysis(df: pd.DataFrame, vol_multiplier: float = 2.0, recent_days: int = 30) -> dict:
-    data = df.copy()
-    data["MA5"] = data["Close"].rolling(window=5).mean()
+    required = {"Open", "High", "Low", "Close", "Volume"}
+    missing = required.difference(df.columns)
+    if missing:
+        raise ValueError(f"股價資料缺少必要欄位：{', '.join(sorted(missing))}")
+    data = df.copy().sort_index()
+    data = data.dropna(subset=["Open", "High", "Low", "Close", "Volume"])
+    if len(data) < 20:
+        raise ValueError(f"有效交易日資料不足：目前 {len(data)} 筆，至少需要 20 筆")
+    if (data[["Open", "High", "Low", "Close", "Volume"]] < 0).any().any():
+        raise ValueError("股價或成交量出現負值，資料品質檢查未通過")
+    data["MA5"] = data["Close"].rolling(window=5, min_periods=5).mean()
     data["MA20"] = data["Close"].rolling(window=20).mean()
     data["Vol_MA20"] = data["Volume"].rolling(window=20).mean()
-    data["Large_Buy"] = (data["Volume"] > data["Vol_MA20"] * vol_multiplier) & (
+    # 放量收紅只代表價格與成交量型態，不代表法人或主力買超。
+    data["Volume_Surge_Up"] = (data["Volume"] > data["Vol_MA20"] * vol_multiplier) & (
         data["Close"] > data["Open"]
     )
 
     cutoff = pd.Timestamp(datetime.now(TZ).replace(tzinfo=None) - timedelta(days=recent_days))
     if data.index.tz is not None:
         cutoff = cutoff.tz_localize(data.index.tz)
-    recent_large_buy = data[data["Large_Buy"] & (data.index >= cutoff)]
+    recent_volume_surge = data[data["Volume_Surge_Up"] & (data.index >= cutoff)]
 
     latest = data.iloc[-1]
     close = float(latest["Close"])
     opn = float(latest["Open"])
-    ma5 = float(latest["MA5"]) if pd.notna(latest["MA5"]) else close
-    ma20 = float(latest["MA20"]) if pd.notna(latest["MA20"]) else close
+    if pd.isna(latest["MA5"]) or pd.isna(latest["MA20"]):
+        raise ValueError("均線資料不足，無法進行可靠的技術分析")
+    ma5 = float(latest["MA5"])
+    ma20 = float(latest["MA20"])
     vol = float(latest["Volume"])
     vol_ma20 = (
         float(latest["Vol_MA20"])
@@ -342,7 +354,7 @@ def compute_technical_analysis(df: pd.DataFrame, vol_multiplier: float = 2.0, re
         else 0.0
     )
     vol_ratio = vol / vol_ma20 if vol_ma20 > 0 else 0.0
-    is_large_buy = bool(vol_ma20 > 0 and vol > vol_ma20 * vol_multiplier and close > opn)
+    is_volume_surge_up = bool(vol_ma20 > 0 and vol > vol_ma20 * vol_multiplier and close > opn)
 
     if len(data) >= 11:
         prev_10_high = float(data["High"].iloc[-11:-1].max())
@@ -358,18 +370,20 @@ def compute_technical_analysis(df: pd.DataFrame, vol_multiplier: float = 2.0, re
         advice.append("⚠️ 技術面偏弱：股價跌破 20 日均線，短線需注意回檔風險或尋求底部支撐。")
     else:
         advice.append("⚖️ 技術面盤整：目前多空膠著，建議觀望或等待明確突破訊號。")
-    if is_large_buy:
-        advice.append("🔥 盤勢亮點：今日成交量大增且帶紅K，主力資金積極進駐！")
+    if is_volume_surge_up:
+        advice.append("📊 量價訊號：今日成交量高於近期均量且收紅；此訊號不代表法人或主力買超。")
 
     return {
         "df": data,
-        "recent_large_buy": recent_large_buy,
+        "recent_large_buy": recent_volume_surge,  # 舊欄位名稱保留，供既有介面相容
+        "recent_volume_surge": recent_volume_surge,
         "latest_date": data.index[-1].strftime("%Y-%m-%d"),
         "latest_close": close,
         "latest_vol": vol,
         "latest_vol_ma20": vol_ma20,
         "today_vol_ratio": vol_ratio,
-        "is_today_large_buy": is_large_buy,
+        "is_today_large_buy": is_volume_surge_up,  # 舊欄位名稱保留，語意已修正
+        "is_volume_surge_up": is_volume_surge_up,
         "short_trend": "偏多" if close > ma5 else "偏空",
         "mid_trend": "多頭排列" if ma5 > ma20 else "空頭排列/盤整",
         "prev_10_high": round(prev_10_high, 2),
@@ -605,8 +619,9 @@ def get_top_turnover(n: int) -> list[tuple[str, str]]:
         rows.sort(reverse=True)
         return [(c, nm) for _, c, nm in rows[:n]]
     except Exception as e:
-        logger.warning("取得成交值排行失敗，改用內建熱門股：%s", e)
-        return [(c, nm) for nm, c in FALLBACK_NAME_TO_CODE.items() if not c.startswith("00")]
+        # 不可將熱門股備援清單偽裝成即時成交值排名。
+        logger.error("取得上市成交值排行失敗，停止本次排行掃描：%s", e)
+        return []
 
 
 def get_candidate_pool(mode: str, top_n: int) -> list[tuple[str, str]]:
@@ -645,14 +660,14 @@ def score_stock(code: str, name: str, multiplier: float):
         reasons.append("多頭排列")
     if a["is_today_large_buy"]:
         score += 3
-        reasons.append(f"今日爆量收紅({a['today_vol_ratio']:.1f}倍)")
+        reasons.append(f"放量收紅訊號({a['today_vol_ratio']:.1f}倍；非法人買超資料)")
     elif a["today_vol_ratio"] > 1.2 and close > float(latest["Open"]):
         score += 1
         reasons.append(f"量增收紅({a['today_vol_ratio']:.1f}倍)")
     n_recent = len(a["recent_large_buy"])
     if n_recent:
         score += min(n_recent, 2)
-        reasons.append(f"近一月大買量{n_recent}次")
+        reasons.append(f"近一月放量收紅{n_recent}次")
     if close >= a["prev_10_high"] * 0.98:
         score += 1
         reasons.append("逼近/突破10日高")
@@ -665,6 +680,8 @@ def score_stock(code: str, name: str, multiplier: float):
         "code": code, "name": name, "date": a["latest_date"],
         "close": round(close, 2), "chg": round(chg, 2), "score": score,
         "vol_ratio": round(a["today_vol_ratio"], 2),
+        "data_source": _symbol,
+        "data_status": "最新交易日" if a["latest_date"] == datetime.now(TZ).strftime("%Y-%m-%d") else "非當日資料",
         "reasons": "、".join(reasons) if reasons else "無明顯訊號",
         "breakout": a["breakout_price"], "stop": a["stop_breakout"],
     }
@@ -811,7 +828,10 @@ def scheduled_run(cfg: dict, force: bool = False):
     sig, results = push_signals(cfg, df, dedupe=dedupe, title=title, require_today=req_today)
 
     if mode == "closing":
-        update_state(lambda s: s.update(closing_done=today), parts=("runtime",))
+        # 僅在取得當日有效行情時標記完成；空資料或舊資料應保留重試機會。
+        has_today_data = not df.empty and (df["date"] == today).any()
+        if has_today_data:
+            update_state(lambda s: s.update(closing_done=today), parts=("runtime",))
 
     summary = f"{title}：掃描 {len(df)} 檔，達標 {len(sig)} 檔｜" + "、".join(results)
     update_state(
