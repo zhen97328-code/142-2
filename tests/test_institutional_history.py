@@ -13,6 +13,7 @@ class HistoricalInstitutionalTests(unittest.TestCase):
             "投信買賣超股數", "自營商買賣超股數", "三大法人買賣超股數",
         ]
         payload = {
+            "stat": "OK",
             "date": "20261211",
             "fields": fields,
             "data": [["2330", "1,000", "200", "-100", "1,100"]],
@@ -28,7 +29,7 @@ class HistoricalInstitutionalTests(unittest.TestCase):
             "投信買賣超股數", "自營商買賣超股數", "三大法人買賣超股數",
         ]
         payload = {
-            "date": "20261211", "fields": fields,
+            "stat": "OK", "date": "20261211", "fields": fields,
             "data": [["2330", "100", "100", "100", "999"]],
         }
         self.assertEqual(history.parse_twse_history(payload, date(2026, 12, 11)), {})
@@ -134,6 +135,62 @@ class HistoricalInstitutionalTests(unittest.TestCase):
         self.assertEqual(mocked.call_args.kwargs["timeout"], (8, 25))
         history.clear_history_cache()
 
+    def test_twse_history_reports_non_ok_status_clearly(self):
+        payload = {"stat": "查無資料", "total": 0}
+        with self.assertRaisesRegex(ValueError, "stat 非 OK"):
+            history.parse_twse_history(payload, date(2026, 12, 11))
+
+    def test_summary_requires_complete_per_stock_coverage(self):
+        newest = date(2026, 12, 11)
+        data = {}
+        for offset in range(20):
+            day = newest - timedelta(days=offset)
+            data[day] = {} if offset == 7 else {"2330": {
+                "foreign": 10, "trust": 2, "dealer": 3, "total": 15,
+            }}
+        result = history.summarize_trend(data, "2330")
+        self.assertEqual(result["status"], "資料不足")
+        self.assertEqual(result["total_20d_coverage"], 19)
+        self.assertIsNone(result["total_20d_net"])
+        self.assertIn("19/20", result["warnings"][0])
+
+    def test_fetch_day_falls_back_to_all_when_twse_status_is_not_ok(self):
+        day = date(2026, 12, 11)
+        history.clear_history_cache()
+
+        class FakeResponse:
+            def __init__(self, payload):
+                self.payload = payload
+
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return self.payload
+
+        valid = {
+            "stat": "OK",
+            "date": "20261211",
+            "fields": [
+                "證券代號", "外陸資買賣超股數(不含外資自營商)",
+                "投信買賣超股數", "自營商買賣超股數",
+                "三大法人買賣超股數",
+            ],
+            "data": [["2330", "100", "20", "30", "150"]],
+        }
+        with patch.object(
+            history.requests, "get",
+            side_effect=[FakeResponse({"stat": "查無資料", "total": 0}), FakeResponse(valid)],
+        ) as mocked:
+            result = history._fetch_day("上市", day)
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["records"]["2330"]["total"], 150)
+        self.assertEqual(mocked.call_count, 2)
+        self.assertEqual(mocked.call_args_list[0].kwargs["params"]["selectType"], "ALLBUT0999")
+        self.assertEqual(mocked.call_args_list[1].kwargs["params"]["selectType"], "ALL")
+        history.clear_history_cache()
+
     def test_fetch_day_does_not_retry_invalid_payload(self):
         day = date(2026, 12, 10)
         history.clear_history_cache()
@@ -143,7 +200,7 @@ class HistoricalInstitutionalTests(unittest.TestCase):
                 return None
 
             def json(self):
-                return {"date": "20261209", "fields": [], "data": []}
+                return {"stat": "OK", "date": "20261209", "fields": [], "data": []}
 
         with patch.object(history.requests, "get", return_value=FakeResponse()) as mocked:
             result = history._fetch_day("上市", day)
