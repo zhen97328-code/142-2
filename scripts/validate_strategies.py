@@ -70,6 +70,12 @@ STOPS = (None, 0.08)
 PRIMARY = (10, None)
 TREND_WEIGHTS = (0, 0.5, 1, 2)
 WINDOW = 20
+# 技術面分數拆解：討論期／保留期的切法事先固定（依日期先後，前 2/3 與後 1/3），不依結果調整
+HOLDOUT_FRACTION = 1 / 3
+# 各項分數預期的方向：加分項預期報酬較高(+1)、扣分項預期較低(-1)；與 core 的分數正負號一致（有測試）
+EXPECTED_DIRECTION = {"trend_alignment": 1.0, "today_volume_signal": 1.0, "recent_surge": 1.0,
+                      "near_10d_high": 1.0, "overextension": -1.0}
+MIN_GROUP = 3  # 每期「有該項/沒有該項」兩組至少各幾檔，否則該期不計
 MIN_RETAINED_RATIO = 0.85
 MAX_SUSPECTED_CLOSURES = 3
 COST = be.CostModel()
@@ -187,7 +193,7 @@ def fetch_institutional(cal, markets, repair_cooldown=15.0):
 # Observations
 # --------------------------------------------------------------------------
 def tech_features(history_frame):
-    """(technical score, 20-day average volume) using the live scoring code."""
+    """(technical score, 20-day average volume, {component: points}) using the live scoring code."""
     if len(history_frame) < 25:
         return None
     last_bar = pd.Timestamp(history_frame.index[-1])
@@ -196,7 +202,8 @@ def tech_features(history_frame):
     except ValueError:
         return None
     score, _ = core.technical_signal_score(analysis)
-    return score, float(analysis["latest_vol_ma20"])
+    components = {k: pts for k, pts, _ in core.technical_signal_components(analysis)}
+    return score, float(analysis["latest_vol_ma20"]), components
 
 
 def build_observations(frames, meta, cal, signal_dates, results):
@@ -218,7 +225,7 @@ def build_observations(frames, meta, cal, signal_dates, results):
             if features is None:
                 exclusions["技術面歷史不足"] += 1
                 continue
-            tech, vol20 = features
+            tech, vol20, components = features
             if vol20 < core.MIN_AVG_VOLUME:
                 exclusions["流動性不足(均量<50萬股)"] += 1
                 continue
@@ -236,7 +243,8 @@ def build_observations(frames, meta, cal, signal_dates, results):
                 exclusions["20日法人資料不完整"] += 1
                 continue
             row = {"date": t.isoformat(), "code": code, "market": market,
-                   "tech": tech, "daily_inst": daily, "trend": trend}
+                   "tech": tech, "daily_inst": daily, "trend": trend,
+                   **{f"c_{k}": components.get(k, 0) for k in core.TECH_COMPONENT_LABELS}}
             for horizon, stop in CONFIGS:
                 trade = be.simulate_trade(frame, ts, horizon, stop, COST)
                 trade_status[(horizon, stop, trade["status"])] += 1
@@ -308,6 +316,50 @@ def evaluate(obs: pd.DataFrame) -> dict:
     return out
 
 
+def decompose(obs: pd.DataFrame, horizon=PRIMARY[0], stop=PRIMARY[1],
+              holdout_fraction=HOLDOUT_FRACTION) -> dict:
+    """技術面各組成項目單獨有沒有用（探索性，結果只當假說）。
+
+    每個交易日，比較「有該項得分/扣分」與「沒有」兩組股票的平均淨報酬，差異乘上該項分數的
+    正負號（加分項期望為正、扣分項期望為負），得到「方向正確時為正」的每期優勢，再對日期做
+    bootstrap。日期依先後切成討論期與保留期，切法事先固定；只有兩段都顯示優勢才算一致。
+    """
+    col = cfg_col(horizon, stop)
+    all_dates = sorted(obs["date"].unique())
+    step = 1 if horizon <= SIGNAL_SPACING else 2
+    dates = all_dates[::step]
+    cut = len(dates) - int(round(len(dates) * holdout_fraction))
+    split = {"討論期": dates[:cut], "保留期": dates[cut:]}
+    out = {"split": {k: (v[0], v[-1], len(v)) if v else None for k, v in split.items()}, "components": {}}
+    for key in core.TECH_COMPONENT_LABELS:
+        column = f"c_{key}"
+        sign = EXPECTED_DIRECTION[key]
+        per_date = {}
+        for d in dates:
+            day = obs[(obs["date"] == d)].dropna(subset=[col])
+            has, lacks = day[day[column] != 0][col], day[day[column] == 0][col]
+            per_date[d] = (sign * (has.mean() - lacks.mean())
+                           if len(has) >= MIN_GROUP and len(lacks) >= MIN_GROUP else np.nan)
+        series = pd.Series(per_date)
+        share = float((obs[column] != 0).mean())
+        entry = {"sign": sign, "share_with": share}
+        for name, ds in split.items():
+            entry[name] = be.paired_bootstrap(series.reindex(ds))
+        entry["consistency"] = decomposition_label(entry["討論期"], entry["保留期"])
+        out["components"][key] = entry
+    return out
+
+
+def decomposition_label(discovery: dict, holdout: dict) -> str:
+    if discovery["n"] < 2 or holdout["n"] < 2:
+        return "樣本不足"
+    if discovery["ci_low"] > 0 and holdout["ci_low"] > 0:
+        return "兩段皆顯示正向優勢（假說，待更多資料確認）"
+    if discovery["ci_high"] < 0 and holdout["ci_high"] < 0:
+        return "兩段皆顯示反向（此項可能無益或有害）"
+    return "無法判斷（區間包含 0 或兩段不一致）"
+
+
 def verdict(result: dict) -> tuple[str, str]:
     primary = result[PRIMARY]
     s2_vs_s1 = primary["pairs"][("S2 S1+法人趨勢(權重1)", "S1 技術面+當日法人(現行)")]
@@ -337,6 +389,23 @@ def ci_text(b):
     if not b or b["n"] < 2:
         return "樣本不足"
     return f"{pct(b['mean'])}（95% 區間 {pct(b['ci_low'])} ~ {pct(b['ci_high'])}，n={b['n']}）"
+
+
+def render_decomposition(dec: dict) -> list[str]:
+    lines = ["## 技術面分數拆解（探索性；結果只當假說，不改變現行排名）", "",
+             "每個交易日比較「有該項」與「沒有該項」的股票平均淨報酬（持有 "
+             f"{PRIMARY[0]} 個交易日、已扣成本），乘上該項分數的正負號，所以**正值代表該項的方向是對的**。"
+             f"每期兩組至少各 {MIN_GROUP} 檔才計入。日期先依先後切成討論期與保留期（切法事先固定）。", ""]
+    for name, box in dec["split"].items():
+        lines.append(f"- {name}：" + (f"{box[0]} ~ {box[1]}，{box[2]} 期" if box else "無資料"))
+    lines += ["", "| 項目 | 持有該項的比例 | 討論期優勢 | 保留期優勢 | 判讀 |", "|---|---|---|---|---|"]
+    for key, e in dec["components"].items():
+        lines.append(f"| {core.TECH_COMPONENT_LABELS[key]} | {pct(e['share_with'], 0)} | "
+                     f"{ci_text(e['討論期'])} | {ci_text(e['保留期'])} | {e['consistency']} |")
+    lines += ["", "注意：各項彼此相關（例如放量收紅常伴隨逼近高點），單項差異不等於該項獨立貢獻；"
+              "這裡同時檢查 5 個項目，偶然出現一項「顯著」並不稀奇。除非兩段都一致且之後的新資料再次確認，"
+              "否則不應據此調整權重。", ""]
+    return lines
 
 
 def render_report(ctx: dict, result: dict) -> str:
@@ -387,7 +456,10 @@ def render_report(ctx: dict, result: dict) -> str:
         wfd = r["wf"]["diff_vs_s1"] if r["wf"] else None
         lines.append(f"| {h}{' ★' if (h, s) == PRIMARY else ''} | {'無' if s is None else f'{int(s * 100)}%'} | "
                      f"{ci_text(s1u)} | {ci_text(s2s1)} | {ci_text(wfd) if wfd else 'n/a'} |")
-    lines += ["", "★ 為主要規格。", "", "## 限制（請一併閱讀）", "",
+    lines += ["", "★ 為主要規格。", ""]
+    if ctx.get("decomposition"):
+        lines += render_decomposition(ctx["decomposition"])
+    lines += ["## 限制（請一併閱讀）", "",
               "- **存活者／選樣偏差**：股票池以今日的認知挑選，已下市或表現差而不再熱門者不在其中。"
               "全樣本平均與策略共用同一偏差，相對比較受影響較小，但絕對報酬不可直接當作實盤預期。",
               "- **樣本期間短**：約兩年、同一段市場環境；不同行情（空頭、盤整）下結果可能不同。",
@@ -428,6 +500,7 @@ def main():
         "n_signal_dates": obs["date"].nunique(), "n_obs": len(obs),
         "first_date": obs["date"].min(), "last_date": obs["date"].max(),
         "exclusions": dict(exclusions),
+        "decomposition": decompose(obs),
     }
     report = render_report(ctx, result)
     Path("strategy_validation_report.md").write_text(report, encoding="utf-8")

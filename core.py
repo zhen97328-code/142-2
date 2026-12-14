@@ -819,36 +819,50 @@ def validate_price_history(
     }
 
 
+TECH_COMPONENT_LABELS = {
+    "trend_alignment": "多頭排列(收盤>20MA 且 5MA>20MA)",
+    "today_volume_signal": "今日放量收紅/量增收紅",
+    "recent_surge": "近一月放量收紅次數",
+    "near_10d_high": "逼近/突破10日高",
+    "overextension": "乖離20MA過大(扣分)",
+}
+
+
+def technical_signal_components(a: dict) -> list[tuple[str, int, str]]:
+    """技術面分數的組成項目 [(key, 分數, 理由)]；只列出實際得分/扣分的項目（純函式）。
+
+    總分 = 各項相加（見 technical_signal_score）。拆開提供是為了讓歷史驗證能檢查
+    「每一項各自有沒有用」，而不是只看加總後的黑箱分數。
+    """
+    latest = a["df"].iloc[-1]
+    close = a["latest_close"]
+    ma5, ma20 = float(latest["MA5"]), float(latest["MA20"])
+    parts = []
+    if close > ma20 and ma5 > ma20:
+        parts.append(("trend_alignment", 2, "多頭排列"))
+    if a["is_today_large_buy"]:
+        parts.append(("today_volume_signal", 3,
+                      f"放量收紅訊號({a['today_vol_ratio']:.1f}倍；非法人買超資料)"))
+    elif a["today_vol_ratio"] > 1.2 and close > float(latest["Open"]):
+        parts.append(("today_volume_signal", 1, f"量增收紅({a['today_vol_ratio']:.1f}倍)"))
+    n_recent = len(a["recent_large_buy"])
+    if n_recent:
+        parts.append(("recent_surge", min(n_recent, 2), f"近一月放量收紅{n_recent}次"))
+    if close >= a["prev_10_high"] * 0.98:
+        parts.append(("near_10d_high", 1, "逼近/突破10日高"))
+    gap = (close / ma20 - 1) * 100
+    if gap > 12:
+        parts.append(("overextension", -1, f"乖離20MA過大({gap:.0f}%)"))
+    return parts
+
+
 def technical_signal_score(a: dict) -> tuple[int, list[str]]:
     """技術面分數（純函式）。即時掃描與回測共用同一份，避免兩邊邏輯悄悄分歧。
 
     a：compute_technical_analysis 的輸出。
     """
-    latest = a["df"].iloc[-1]
-    close = a["latest_close"]
-    ma5, ma20 = float(latest["MA5"]), float(latest["MA20"])
-    score, reasons = 0, []
-    if close > ma20 and ma5 > ma20:
-        score += 2
-        reasons.append("多頭排列")
-    if a["is_today_large_buy"]:
-        score += 3
-        reasons.append(f"放量收紅訊號({a['today_vol_ratio']:.1f}倍；非法人買超資料)")
-    elif a["today_vol_ratio"] > 1.2 and close > float(latest["Open"]):
-        score += 1
-        reasons.append(f"量增收紅({a['today_vol_ratio']:.1f}倍)")
-    n_recent = len(a["recent_large_buy"])
-    if n_recent:
-        score += min(n_recent, 2)
-        reasons.append(f"近一月放量收紅{n_recent}次")
-    if close >= a["prev_10_high"] * 0.98:
-        score += 1
-        reasons.append("逼近/突破10日高")
-    gap = (close / ma20 - 1) * 100
-    if gap > 12:
-        score -= 1
-        reasons.append(f"乖離20MA過大({gap:.0f}%)")
-    return score, reasons
+    parts = technical_signal_components(a)
+    return sum(points for _, points, _ in parts), [reason for _, _, reason in parts]
 
 
 def institutional_signal_score(total_net: int, vol_ma20: float) -> tuple[int, str | None]:
