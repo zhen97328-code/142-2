@@ -48,6 +48,9 @@ class InstitutionalTrendBacktestTests(unittest.TestCase):
         self.assertEqual(len(SAMPLE), 20)
         self.assertEqual(sum(1 for _, _, market in SAMPLE if market == "上市"), 10)
         self.assertEqual(sum(1 for _, _, market in SAMPLE if market == "上櫃"), 10)
+        sample_markets = {code: market for code, _, market in SAMPLE}
+        self.assertEqual(sample_markets["3374"], "上櫃")
+        self.assertNotIn("3443", sample_markets)
 
     def test_signal_dates_select_eight_non_overlapping_20_session_windows(self):
         index = pd.bdate_range("2026-01-01", periods=200)
