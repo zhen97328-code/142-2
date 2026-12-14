@@ -8,6 +8,7 @@ from __future__ import annotations
 import threading
 import time
 from datetime import date, datetime, timedelta
+from concurrent.futures import ThreadPoolExecutor
 from zoneinfo import ZoneInfo
 
 import requests
@@ -271,14 +272,18 @@ def fetch_institutional_trend(stock_code, market, days=20, end_date=None, sessio
         # Filter weekends and verified closure dates before choosing the newest N
         # sessions, so an emergency closure never consumes one of the 20 slots.
         target_dates = filter_session_dates(session_dates, end=end, limit=requested)
-        for day in target_dates:
-            day_result = _fetch_day(market, day)
-            if not day_result["ok"]:
-                errors.append(f"{day.isoformat()}：{day_result['error']}")
-            elif day_result["records"]:
-                records_by_date[day] = day_result["records"]
-            else:
-                errors.append(f"{day.isoformat()}：官方 API 回傳成功但沒有可驗證的法人資料列")
+        # Historical backtests may need many market sessions. Fetch a small,
+        # bounded number concurrently so transient slow responses do not make
+        # the entire 20-session window exceed the workflow time limit.
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            day_results = executor.map(lambda day: (day, _fetch_day(market, day)), target_dates)
+            for day, day_result in day_results:
+                if not day_result["ok"]:
+                    errors.append(f"{day.isoformat()}：{day_result['error']}")
+                elif day_result["records"]:
+                    records_by_date[day] = day_result["records"]
+                else:
+                    errors.append(f"{day.isoformat()}：官方 API 回傳成功但沒有可驗證的法人資料列")
     else:
         cursor = end
         calendar_days = 0
