@@ -58,51 +58,29 @@ def _date_index(df):
 
 
 def technical_score(data):
-    """Reproduce the current technical score components at a historical date."""
-    close = data["Close"].astype(float)
-    high = data["High"].astype(float)
-    opn = data["Open"].astype(float)
-    volume = data["Volume"].astype(float)
+    """Technical score at a historical date, using the live scoring code.
+
+    Delegates to core.compute_technical_analysis / core.technical_signal_score so
+    this backtest always evaluates the same rules the live scan applies. The
+    "recent surge" window is anchored to the signal date (as_of), not to today.
+    """
     if len(data) < 25:
         return None
-    ma5 = close.rolling(5).mean().iloc[-1]
-    ma20 = close.rolling(20).mean().iloc[-1]
-    vol20 = volume.rolling(20).mean().iloc[-1]
-    if pd.isna(ma5) or pd.isna(ma20) or pd.isna(vol20) or vol20 <= 0:
+    signal_day = _date_index(data)[-1]
+    try:
+        analysis = core.compute_technical_analysis(data, vol_multiplier=2.0, as_of=signal_day)
+    except ValueError:
         return None
-    latest_close = close.iloc[-1]
-    latest_open = opn.iloc[-1]
-    latest_vol = volume.iloc[-1]
-    vol_ratio = latest_vol / vol20
-    score = 0
-    if latest_close > ma20 and ma5 > ma20:
-        score += 2
-    if latest_vol > vol20 * 2.0 and latest_close > latest_open:
-        score += 3
-    elif vol_ratio > 1.2 and latest_close > latest_open:
-        score += 1
-    surge_mask = (volume > volume.rolling(20).mean() * 2.0) & (close > opn)
-    recent_cutoff = _date_index(data)[-1] - pd.Timedelta(days=30)
-    recent_surge = int(surge_mask[_date_index(data) >= recent_cutoff].sum())
-    score += min(int(recent_surge), 2)
-    prev_high = high.iloc[-11:-1].max()
-    if latest_close >= prev_high * 0.98:
-        score += 1
-    gap = (latest_close / ma20 - 1) * 100
-    if gap > 12:
-        score -= 1
-    return {"score": score, "vol20": float(vol20), "close": float(latest_close)}
+    vol20 = analysis["latest_vol_ma20"]
+    if vol20 <= 0:
+        return None
+    score, _reasons = core.technical_signal_score(analysis)
+    return {"score": score, "vol20": float(vol20), "close": float(analysis["latest_close"])}
 
 
 def daily_institutional_score(total_net, vol20):
-    ratio = total_net / vol20 if vol20 > 0 else 0.0
-    if ratio >= 0.05:
-        return 2
-    if ratio > 0:
-        return 1
-    if ratio < -0.05:
-        return -1
-    return 0
+    """Single-session institutional score; identical to the live scan's rule."""
+    return core.institutional_signal_score(total_net, vol20)[0]
 
 
 def trend_shadow_score(trend, vol20):

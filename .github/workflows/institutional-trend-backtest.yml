@@ -13,6 +13,8 @@ on:
       - "tests/test_market_calendar.py"
       - "tests/test_institutional_trend_backtest.py"
       - "tests/test_institutional_fetch_reliability.py"
+      - "tests/test_scoring_parity.py"
+      - "tests/test_scoring_integrity.py"
       - ".github/workflows/institutional-trend-backtest.yml"
   workflow_dispatch:
 

@@ -319,7 +319,9 @@ def fetch_tw_stock_df(stock_code: str, start_date: str):
     return pd.DataFrame(), None
 
 
-def compute_technical_analysis(df: pd.DataFrame, vol_multiplier: float = 2.0, recent_days: int = 30) -> dict:
+def compute_technical_analysis(df: pd.DataFrame, vol_multiplier: float = 2.0, recent_days: int = 30,
+                               as_of=None) -> dict:
+    """as_of：「近 N 日」視窗的基準日；預設為現在（即時用），回測請傳入訊號日避免用到未來。"""
     required = {"Open", "High", "Low", "Close", "Volume"}
     missing = required.difference(df.columns)
     if missing:
@@ -338,7 +340,10 @@ def compute_technical_analysis(df: pd.DataFrame, vol_multiplier: float = 2.0, re
         data["Close"] > data["Open"]
     )
 
-    cutoff = pd.Timestamp(datetime.now(TZ).replace(tzinfo=None) - timedelta(days=recent_days))
+    reference = pd.Timestamp(as_of) if as_of is not None else pd.Timestamp(datetime.now(TZ).replace(tzinfo=None))
+    if reference.tzinfo is not None:
+        reference = reference.tz_localize(None)
+    cutoff = reference - timedelta(days=recent_days)
     if data.index.tz is not None:
         cutoff = cutoff.tz_localize(data.index.tz)
     recent_volume_surge = data[data["Volume_Surge_Up"] & (data.index >= cutoff)]
@@ -807,25 +812,14 @@ def validate_price_history(
     }
 
 
-def score_stock(code: str, name: str, multiplier: float):
-    """技術面打分；資料不足或流動性太低回傳 None"""
-    start = (datetime.now(TZ) - timedelta(days=150)).strftime("%Y-%m-%d")
-    df, _symbol = fetch_tw_stock_df(code, start_date=start)
-    if df.empty or len(df) < 25:
-        return None
+def technical_signal_score(a: dict) -> tuple[int, list[str]]:
+    """技術面分數（純函式）。即時掃描與回測共用同一份，避免兩邊邏輯悄悄分歧。
 
-    quality = validate_price_history(df)
-    a = compute_technical_analysis(df, vol_multiplier=multiplier)
-    inst = institutional.fetch_institutional_snapshot(code)
-    d = a["df"]
-    latest = d.iloc[-1]
-    if a["latest_vol_ma20"] < MIN_AVG_VOLUME:
-        return None
-
+    a：compute_technical_analysis 的輸出。
+    """
+    latest = a["df"].iloc[-1]
     close = a["latest_close"]
     ma5, ma20 = float(latest["MA5"]), float(latest["MA20"])
-    chg = (close / float(d["Close"].iloc[-2]) - 1) * 100
-
     score, reasons = 0, []
     if close > ma20 and ma5 > ma20:
         score += 2
@@ -847,6 +841,39 @@ def score_stock(code: str, name: str, multiplier: float):
     if gap > 12:
         score -= 1
         reasons.append(f"乖離20MA過大({gap:.0f}%)")
+    return score, reasons
+
+
+def institutional_signal_score(total_net: int, vol_ma20: float) -> tuple[int, str | None]:
+    """單日三大法人合計買賣超相對 20 日均量的分數（純函式；呼叫前須確認日期已對齊）。"""
+    ratio = total_net / vol_ma20 if vol_ma20 > 0 else 0.0
+    if ratio >= 0.05:
+        return 2, f"三大法人合計買超（{total_net:,} 股，約均量 {ratio:.1%}）"
+    if ratio > 0:
+        return 1, f"三大法人小幅買超（{total_net:,} 股）"
+    if ratio < -0.05:
+        return -1, f"三大法人合計賣超（{total_net:,} 股）"
+    return 0, None
+
+
+def score_stock(code: str, name: str, multiplier: float):
+    """技術面打分；資料不足或流動性太低回傳 None"""
+    start = (datetime.now(TZ) - timedelta(days=150)).strftime("%Y-%m-%d")
+    df, _symbol = fetch_tw_stock_df(code, start_date=start)
+    if df.empty or len(df) < 25:
+        return None
+
+    quality = validate_price_history(df)
+    a = compute_technical_analysis(df, vol_multiplier=multiplier)
+    inst = institutional.fetch_institutional_snapshot(code)
+    d = a["df"]
+    if a["latest_vol_ma20"] < MIN_AVG_VOLUME:
+        return None
+
+    close = a["latest_close"]
+    chg = (close / float(d["Close"].iloc[-2]) - 1) * 100
+
+    score, reasons = technical_signal_score(a)
 
     institutional_score = 0
     institutional_status = inst.get("status", "資料不足")
@@ -858,16 +885,11 @@ def score_stock(code: str, name: str, multiplier: float):
         )
         institutional_status = "日期不符"
     elif institutional_status == "合格":
-        net_ratio = inst["total_net"] / a["latest_vol_ma20"] if a["latest_vol_ma20"] > 0 else 0.0
-        if net_ratio >= 0.05:
-            institutional_score = 2
-            reasons.append(f"三大法人合計買超（{inst['total_net']:,} 股，約均量 {net_ratio:.1%}）")
-        elif net_ratio > 0:
-            institutional_score = 1
-            reasons.append(f"三大法人小幅買超（{inst['total_net']:,} 股）")
-        elif net_ratio < -0.05:
-            institutional_score = -1
-            reasons.append(f"三大法人合計賣超（{inst['total_net']:,} 股）")
+        institutional_score, inst_reason = institutional_signal_score(
+            inst["total_net"], a["latest_vol_ma20"]
+        )
+        if inst_reason:
+            reasons.append(inst_reason)
         score += institutional_score
     else:
         reasons.append("法人籌碼資料不足，未納入評分")
