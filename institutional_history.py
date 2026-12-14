@@ -5,16 +5,23 @@ backtested. Missing sessions never become zero flows.
 """
 from __future__ import annotations
 
+import json
+import logging
+import os
+import random
 import threading
 import time
+from collections import Counter
 from datetime import date, datetime, timedelta
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import requests
 
 from market_calendar import filter_session_dates, is_market_closed
 
+LOGGER = logging.getLogger(__name__)
 TZ = ZoneInfo("Asia/Taipei")
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 TWSE_URL = "https://www.twse.com.tw/rwd/zh/fund/T86"
@@ -22,6 +29,29 @@ TPEX_URL = "https://www.tpex.org.tw/www/zh-tw/insti/dailyTrade"
 _CACHE_LOCK = threading.Lock()
 _DAY_CACHE = {}
 _CACHE_TTL = 6 * 60 * 60
+_FAILURE_TTL = 30
+
+# Per-market request policy. TPEx sits behind a CDN whose TLS handshake to the
+# origin intermittently times out or returns HTTP 525 under sustained historical
+# queries, so it gets a longer connect timeout, more attempts, longer backoff
+# and wider spacing between request starts than TWSE.
+_REQUEST_POLICY = {
+    "上市": {"timeout": (8, 25), "attempts": 3, "backoff_base": 1.0,
+             "max_backoff": 8.0, "min_interval": 0.3},
+    "上櫃": {"timeout": (15, 30), "attempts": 5, "backoff_base": 2.0,
+             "max_backoff": 30.0, "min_interval": 0.8},
+}
+_THROTTLE_LOCKS = {market: threading.Lock() for market in _REQUEST_POLICY}
+_LAST_REQUEST_AT = {market: 0.0 for market in _REQUEST_POLICY}
+
+# Optional on-disk cache of *verified* past sessions. Official daily reports for
+# a finished session do not change, so a validated copy can be reused across
+# runs; every entry keeps its source and fetch time and is re-validated on load.
+CACHE_DIR_ENV = "INSTITUTIONAL_HISTORY_CACHE_DIR"
+_DISK_CACHE_VERSION = 1
+_FLOW_KEYS = ("foreign", "trust", "dealer", "total")
+_STATS_LOCK = threading.Lock()
+_FETCH_STATS = Counter()
 
 
 def _integer(value):
@@ -125,6 +155,140 @@ def parse_tpex_history(payload, requested_date):
     return records
 
 
+def _count(event):
+    with _STATS_LOCK:
+        _FETCH_STATS[event] += 1
+
+
+def fetch_stats():
+    """Counts of how day reports were obtained in this process (for run logs)."""
+    with _STATS_LOCK:
+        return dict(_FETCH_STATS)
+
+
+def _throttle(market):
+    """Space out request starts per market so retries do not hammer an upstream."""
+    interval = _REQUEST_POLICY[market]["min_interval"]
+    with _THROTTLE_LOCKS[market]:
+        wait = _LAST_REQUEST_AT[market] + interval - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        _LAST_REQUEST_AT[market] = time.monotonic()
+
+
+def _get_json(market, url, params):
+    _throttle(market)
+    response = requests.get(
+        url, params=params, headers=HEADERS, timeout=_REQUEST_POLICY[market]["timeout"]
+    )
+    response.raise_for_status()
+    return response.json()
+
+
+def _valid_records(records):
+    """Structural and accounting check shared by the parsers' output and disk cache."""
+    if not isinstance(records, dict) or not records:
+        return False
+    for code, row in records.items():
+        if not isinstance(code, str) or not code or not isinstance(row, dict):
+            return False
+        values = [row.get(key) for key in _FLOW_KEYS]
+        if any(type(value) is not int for value in values):
+            return False
+        if values[0] + values[1] + values[2] != values[3]:
+            return False
+    return True
+
+
+def _cache_dir():
+    raw = os.environ.get(CACHE_DIR_ENV, "").strip()
+    return Path(raw) if raw else None
+
+
+def _disk_cache_path(base, market, day):
+    folder = "twse" if market == "上市" else "tpex"
+    return base / folder / f"{day.isoformat()}.json"
+
+
+def _load_disk_day(market, day):
+    base = _cache_dir()
+    if base is None:
+        return None
+    path = _disk_cache_path(base, market, day)
+    if not path.exists():
+        return None
+    try:
+        entry = json.loads(path.read_text(encoding="utf-8"))
+        records = entry.get("records")
+        if (
+            entry.get("version") != _DISK_CACHE_VERSION
+            or entry.get("market") != market
+            or entry.get("date") != day.isoformat()
+            or entry.get("record_count") != len(records or {})
+            or not _valid_records(records)
+        ):
+            raise ValueError("快取內容與版本、市場、日期或會計恆等式不符")
+    except (OSError, ValueError, TypeError, AttributeError) as exc:
+        # A damaged cache entry is ignored and re-fetched, never trusted.
+        LOGGER.warning("忽略無效的法人歷史快取 %s：%s", path, exc)
+        _count("disk_cache_rejected")
+        return None
+    return {
+        "ok": True, "records": records, "error": None, "source": "disk_cache",
+        "source_url": entry.get("source_url"), "fetched_at": entry.get("fetched_at"),
+    }
+
+
+def _store_disk_day(market, day, records, url, params):
+    base = _cache_dir()
+    # Only finished sessions are cached; today's report may still be pending.
+    if base is None or day >= datetime.now(TZ).date() or not _valid_records(records):
+        return
+    path = _disk_cache_path(base, market, day)
+    entry = {
+        "version": _DISK_CACHE_VERSION,
+        "market": market,
+        "date": day.isoformat(),
+        "source_url": url,
+        "source_params": params,
+        "fetched_at": datetime.now(TZ).isoformat(timespec="seconds"),
+        "record_count": len(records),
+        "records": records,
+    }
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_text(json.dumps(entry, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError as exc:
+        # Caching is an optimisation; failing to write must not fail the fetch.
+        LOGGER.warning("無法寫入法人歷史快取 %s：%s", path, exc)
+
+
+def _forget_failure(market, day):
+    """Drop a cached failure so the next request goes to the network again."""
+    key = (market, day.isoformat())
+    with _CACHE_LOCK:
+        cached = _DAY_CACHE.get(key)
+        if cached and not cached[1].get("ok"):
+            del _DAY_CACHE[key]
+
+
+def _retry_delay(policy, attempt, exc):
+    retry_after = None
+    response_obj = getattr(exc, "response", None)
+    if response_obj is not None:
+        retry_after = getattr(response_obj, "headers", {}).get("Retry-After")
+    try:
+        if retry_after:
+            return min(policy["max_backoff"], max(0.0, float(retry_after)))
+    except (TypeError, ValueError):
+        pass
+    delay = min(policy["max_backoff"], policy["backoff_base"] * (2 ** attempt))
+    # Jitter keeps concurrent workers from retrying in lockstep.
+    return delay + random.uniform(0, delay * 0.25)
+
+
 def _fetch_day(market, day):
     key = (market, day.isoformat())
     now = time.monotonic()
@@ -132,6 +296,12 @@ def _fetch_day(market, day):
         cached = _DAY_CACHE.get(key)
         if cached and cached[0] > now:
             return cached[1]
+    disk_result = _load_disk_day(market, day)
+    if disk_result is not None:
+        _count("disk_cache_hit")
+        with _CACHE_LOCK:
+            _DAY_CACHE[key] = (time.monotonic() + _CACHE_TTL, disk_result)
+        return disk_result
     if market == "上市":
         params = {"response": "json", "date": day.strftime("%Y%m%d"), "selectType": "ALLBUT0999"}
         url = TWSE_URL
@@ -139,13 +309,15 @@ def _fetch_day(market, day):
         roc = f"{day.year - 1911}/{day.month:02d}/{day.day:02d}"
         params = {"type": "Daily", "sect": "EW", "date": roc, "id": "", "response": "json"}
         url = TPEX_URL
+    policy = _REQUEST_POLICY[market]
     last_error = None
-    for attempt in range(3):
+    retryable = False
+    attempts = 0
+    for attempt in range(policy["attempts"]):
+        attempts = attempt + 1
+        used_params = params
         try:
-            # Separate connect/read timeouts to bound each official API request.
-            response = requests.get(url, params=params, headers=HEADERS, timeout=(8, 25))
-            response.raise_for_status()
-            payload = response.json()
+            payload = _get_json(market, url, params)
             if market == "上市":
                 try:
                     records = parse_twse_history(payload, day)
@@ -156,22 +328,27 @@ def _fetch_day(market, day):
                     if isinstance(payload, dict) and str(payload.get("stat", "")).strip() != "OK":
                         fallback_params = dict(params)
                         fallback_params["selectType"] = "ALL"
-                        fallback_response = requests.get(
-                            url, params=fallback_params, headers=HEADERS, timeout=(8, 25)
-                        )
-                        fallback_response.raise_for_status()
-                        fallback_payload = fallback_response.json()
+                        fallback_payload = _get_json(market, url, fallback_params)
                         try:
                             records = parse_twse_history(fallback_payload, day)
                         except (ValueError, TypeError, KeyError) as fallback_error:
                             raise ValueError(
                                 f"{primary_error}; selectType=ALL 備援亦失敗：{fallback_error}"
                             ) from fallback_error
+                        used_params = fallback_params
                     else:
                         raise
             else:
                 records = parse_tpex_history(payload, day)
-            result = {"ok": True, "records": records, "error": None}
+            result = {
+                "ok": True, "records": records, "error": None, "source": "network",
+                "source_url": url, "attempts": attempts,
+            }
+            _count("network_ok")
+            if attempt:
+                _count("network_ok_after_retry")
+            if records:
+                _store_disk_day(market, day, records, url, used_params)
             with _CACHE_LOCK:
                 _DAY_CACHE[key] = (time.monotonic() + _CACHE_TTL, result)
             return result
@@ -187,31 +364,31 @@ def _fetch_day(market, day):
             )) or isinstance(exc, ValueError)
             if isinstance(exc, requests.exceptions.HTTPError):
                 status_code = getattr(getattr(exc, "response", None), "status_code", None)
+                # 5xx includes Cloudflare 52x origin/handshake errors seen on TPEx.
                 retryable = status_code == 429 or (status_code is not None and status_code >= 500)
-            if not retryable or attempt == 2:
+            if not retryable or attempt == policy["attempts"] - 1:
                 break
-            retry_after = None
-            response_obj = getattr(exc, "response", None)
-            if response_obj is not None:
-                retry_after = getattr(response_obj, "headers", {}).get("Retry-After")
-            try:
-                delay = min(8.0, max(0.0, float(retry_after))) if retry_after else 1.0 * (2 ** attempt)
-            except (TypeError, ValueError):
-                delay = 1.0 * (2 ** attempt)
-            time.sleep(delay)
+            _count("network_retry")
+            time.sleep(_retry_delay(policy, attempt, exc))
         except (ValueError, TypeError, KeyError) as exc:
             # Schema/date/JSON problems are data-quality failures, not transient
             # transport errors; retrying them only delays a clear warning.
             last_error = str(exc)
+            retryable = False
             break
         except Exception as exc:
             last_error = str(exc)
+            retryable = False
             break
-    result = {"ok": False, "records": {}, "error": last_error or "未知 API 錯誤"}
+    _count("network_failed")
+    result = {
+        "ok": False, "records": {}, "error": last_error or "未知 API 錯誤",
+        "retryable": retryable, "attempts": attempts, "source": "network",
+    }
     # Keep failures briefly only; a transient timeout should not poison later
-    # requests for the same market/date for five minutes.
+    # requests for the same market/date for long.
     with _CACHE_LOCK:
-        _DAY_CACHE[key] = (time.monotonic() + 30, result)
+        _DAY_CACHE[key] = (time.monotonic() + _FAILURE_TTL, result)
     return result
 
 
@@ -256,8 +433,14 @@ def summarize_trend(records_by_date, stock_code, windows=(5, 10, 20), required_s
     return result
 
 
-def fetch_institutional_trend(stock_code, market, days=20, end_date=None, session_dates=None):
-    """Fetch up to the requested number of verified sessions for one market."""
+def fetch_institutional_trend(stock_code, market, days=20, end_date=None, session_dates=None,
+                              repair_passes=2, repair_cooldown=15.0):
+    """Fetch up to the requested number of verified sessions for one market.
+
+    With ``session_dates`` (historical/backtest use), days that failed with a
+    transient transport error get up to ``repair_passes`` serial re-fetches after
+    a cooldown. Days that still fail stay reported as errors; nothing is filled in.
+    """
     if market not in {"上市", "上櫃"}:
         return {"status": "資料不足", "warnings": ["市場參數必須是上市或上櫃"]}
     if not str(stock_code).strip():
@@ -279,14 +462,28 @@ def fetch_institutional_trend(stock_code, market, days=20, end_date=None, sessio
         # bounded number concurrently so transient slow responses do not make
         # the entire 20-session window exceed the workflow time limit.
         with ThreadPoolExecutor(max_workers=2) as executor:
-            day_results = executor.map(lambda day: (day, _fetch_day(market, day)), target_dates)
-            for day, day_result in day_results:
-                if not day_result["ok"]:
-                    errors.append(f"{day.isoformat()}：{day_result['error']}")
-                elif day_result["records"]:
-                    records_by_date[day] = day_result["records"]
-                else:
-                    errors.append(f"{day.isoformat()}：官方 API 回傳成功但沒有可驗證的法人資料列")
+            day_results = dict(executor.map(lambda day: (day, _fetch_day(market, day)), target_dates))
+        # Transient upstream failures (timeouts, 5xx/52x) are retried serially
+        # after a pause instead of silently dropping the stock from the sample.
+        for _ in range(max(0, int(repair_passes))):
+            retry_days = [d for d in target_dates
+                          if not day_results[d]["ok"] and day_results[d].get("retryable")]
+            if not retry_days:
+                break
+            LOGGER.info("%s 法人歷史資料 %s 個日期暫時失敗，冷卻 %.0f 秒後重新查詢",
+                        market, len(retry_days), repair_cooldown)
+            time.sleep(repair_cooldown)
+            for day in retry_days:
+                _forget_failure(market, day)
+                day_results[day] = _fetch_day(market, day)
+        for day in target_dates:
+            day_result = day_results[day]
+            if not day_result["ok"]:
+                errors.append(f"{day.isoformat()}：{day_result['error']}")
+            elif day_result["records"]:
+                records_by_date[day] = day_result["records"]
+            else:
+                errors.append(f"{day.isoformat()}：官方 API 回傳成功但沒有可驗證的法人資料列")
     else:
         cursor = end
         calendar_days = 0

@@ -12,6 +12,7 @@ on:
       - "tests/test_institutional_history.py"
       - "tests/test_market_calendar.py"
       - "tests/test_institutional_trend_backtest.py"
+      - "tests/test_institutional_fetch_reliability.py"
       - ".github/workflows/institutional-trend-backtest.yml"
   workflow_dispatch:
 
@@ -34,8 +35,31 @@ jobs:
         run: python -m pip install -r requirements.txt
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
+      # Verified past-session reports are immutable, so keep them between runs:
+      # a rerun only queries days that are still missing instead of hitting the
+      # unstable TPEx endpoint for every session again. Entries are re-validated
+      # on load (schema version, market, date, accounting identity).
+      - name: Restore verified institutional history cache
+        uses: actions/cache/restore@v5
+        with:
+          path: .cache/institutional-history
+          key: institutional-history-v1-${{ github.run_id }}
+          restore-keys: |
+            institutional-history-v1-
       - name: Run point-in-time pilot backtest
+        # Leave headroom under the job limit so the cache-save step still runs.
+        timeout-minutes: 50
+        env:
+          INSTITUTIONAL_HISTORY_CACHE_DIR: .cache/institutional-history
         run: python scripts/backtest_institutional_trend.py
+      # Save even when coverage is incomplete, so the days that did succeed are
+      # not fetched again next time.
+      - name: Save verified institutional history cache
+        if: always()
+        uses: actions/cache/save@v5
+        with:
+          path: .cache/institutional-history
+          key: institutional-history-v1-${{ github.run_id }}
       - name: Upload backtest outputs
         if: always()
         uses: actions/upload-artifact@v5

@@ -97,7 +97,10 @@ class HistoricalInstitutionalTests(unittest.TestCase):
                 session_dates=days,
             )
 
-        self.assertEqual(calls, days)
+        # Thread-pool request order is not defined; the fetched set and the
+        # newest-first reported order are.
+        self.assertEqual(sorted(calls, reverse=True), days)
+        self.assertEqual(result["session_dates"], [d.isoformat() for d in days])
         self.assertEqual(result["market_sessions"], 5)
         self.assertEqual(result["requested_sessions"], 5)
         self.assertEqual(result["total_5d_net"], 75)
@@ -123,10 +126,14 @@ class HistoricalInstitutionalTests(unittest.TestCase):
                 session_dates=sessions,
             )
 
-        self.assertEqual(calls, [
+        expected = [
             date(2026, 10, 28), date(2026, 10, 27), date(2026, 10, 22),
             date(2026, 10, 21), date(2026, 10, 20),
-        ])
+        ]
+        # Days are fetched by a thread pool, so request order is not defined;
+        # which sessions are fetched and the reported order are.
+        self.assertEqual(sorted(calls, reverse=True), expected)
+        self.assertEqual(result["session_dates"], [d.isoformat() for d in expected])
         self.assertNotIn(date(2026, 10, 23), calls)
         self.assertNotIn(date(2026, 10, 26), calls)
         self.assertEqual(result["market_sessions"], 5)

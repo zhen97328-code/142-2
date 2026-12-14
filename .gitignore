@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+.cache/
+institutional_trend_backtest_*.csv

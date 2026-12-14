@@ -327,6 +327,9 @@ def run_backtest():
     print("BACKTEST_SIGNAL_DATES:", [str(d) for d in dates])
     print("BACKTEST_EXPECTED_OBSERVATIONS:", expected_observations)
     print("BACKTEST_OBSERVATIONS:", len(detail))
+    # Where each official day report came from (network vs verified disk cache),
+    # so a passing run can be traced back to its data sources.
+    print("INSTITUTIONAL_FETCH_STATS:", json.dumps(history.fetch_stats(), sort_keys=True))
     print("BACKTEST_COVERAGE_BY_DATE:", json.dumps(coverage_by_date, ensure_ascii=False, sort_keys=True))
     print("BACKTEST_SUMMARY:")
     print(summary_df.to_string(index=False))
