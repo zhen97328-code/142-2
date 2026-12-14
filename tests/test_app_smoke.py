@@ -362,5 +362,34 @@ class AppSmokeTests(unittest.TestCase):
         self.assertIsNotNone(status)
         self.assertTrue(any(status["headline"] in w.value for w in at.warning))
 
+    # ---- 雲端保存狀態 ---------------------------------------------------------
+    def sync_texts(self, status):
+        at = self.run_app(codes=("2330",), current=None,
+                          extra_patches=[patch.object(core, "sync_status", return_value=status)])
+        self.assertHealthy(at)
+        return at, " ".join(c.value for c in at.sidebar.caption), " ".join(w.value for w in at.sidebar.warning)
+
+    def test_sync_not_configured_is_stated_plainly(self):
+        _, captions, warnings = self.sync_texts({"enabled": False, "state": "off", "error": "",
+                                                 "message": "未設定雲端保存：可能遺失"})
+        self.assertIn("未設定雲端保存", captions)
+        self.assertEqual(warnings, "")
+
+    def test_sync_failure_is_a_warning_not_a_quiet_caption(self):
+        _, captions, warnings = self.sync_texts({"enabled": True, "state": "error", "error": "x",
+                                                 "message": "雲端保存失敗：x。資料目前只存在本機"})
+        self.assertIn("雲端保存失敗", warnings)
+        self.assertNotIn("雲端保存失敗", captions)
+
+    def test_sync_ok_is_shown(self):
+        _, captions, _ = self.sync_texts({"enabled": True, "state": "synced", "error": "",
+                                          "message": "最愛與設定已自動保存到 GitHub。"})
+        self.assertIn("已自動保存", captions)
+
+    def test_real_status_without_configuration_does_not_crash(self):
+        at = self.run_app(codes=("2330",), current=None)
+        self.assertHealthy(at)
+        self.assertTrue(any("雲端" in c.value for c in at.sidebar.caption))
+
 if __name__ == "__main__":
     unittest.main()

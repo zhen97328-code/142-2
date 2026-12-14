@@ -61,6 +61,7 @@ def cached_news(code: str, name: str | None):
 # 側邊欄：掃描 / 推播設定
 # ------------------------------------------------------------
 with st.sidebar:
+    sync_slot = st.empty()  # 內容在整個腳本跑完後才填，才能反映這次操作（新增最愛、儲存設定）的同步結果
     st.header("⚙️ 掃描與推播設定")
     pool = st.selectbox(
         "掃描範圍",
@@ -519,3 +520,14 @@ with tab_push:
 平日 09:10–13:30 盤中掃描（同一檔當天只推一次），13:40 之後推一次盤後總結。
 """
         )
+
+
+# ------------------------------------------------------------
+# 雲端保存狀態（放最後，才會包含本次操作的結果）
+# ------------------------------------------------------------
+_sync = core.sync_status()
+with sync_slot.container():
+    if _sync["state"] == "error":
+        st.warning("☁️ " + _sync["message"])
+    else:
+        st.caption("☁️ " + _sync["message"])

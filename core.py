@@ -5,6 +5,7 @@ import os
 import re
 import tempfile
 import threading
+import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
@@ -17,6 +18,7 @@ import requests
 import yfinance as yf
 
 import institutional
+import remote_store
 from market_calendar import get_known_market_closures, parse_twse_holiday_rows
 
 logger = logging.getLogger("stockapp")
@@ -112,6 +114,111 @@ def _write_json_if_changed(path: str, obj: dict) -> None:
     os.replace(tmp, path)  # 原子寫入
 
 
+# ------------------------------------------------------------
+# 雲端自動保存（最愛 + 設定）
+# Streamlit Cloud 重啟後本機 data/ 會消失；有設定 STATE_GITHUB_TOKEN / STATE_GITHUB_REPO
+# 時，config.json 同步到 GitHub 的資料分支。沒設定就只存本機，並在介面上明講。
+# ------------------------------------------------------------
+REMOTE_RETRY_SECONDS = 60
+_REMOTE_LOCK = threading.RLock()
+# state: off（未設定）/ unknown（尚未與雲端確認）/ synced / empty（雲端確認為空）/ error
+_REMOTE = {"state": "unknown", "error": "", "last_attempt": 0.0, "last_payload": None}
+_REMOTE_PRIVATE_KEYS = ("tg_chat",)  # 聊天室 ID 不上傳；請改用 TELEGRAM_CHAT_ID 密鑰
+
+
+def _remote_config():
+    try:
+        return remote_store.load_config(get_secret)
+    except remote_store.RemoteError as exc:
+        _REMOTE.update(state="error", error=str(exc))
+        return None
+
+
+def _config_payload(state: dict) -> dict:
+    settings = {k: v for k, v in state["settings"].items() if k not in _REMOTE_PRIVATE_KEYS}
+    return {"watchlist": state["watchlist"], "settings": settings}
+
+
+def merge_remote_config(remote: dict, local: dict) -> dict:
+    """雲端與本機都有資料時的合併：最愛取聯集，設定以雲端為底、套用本機「與預設不同」的項目。"""
+    watchlist = list(remote.get("watchlist", []))
+    known = {w["code"] for w in watchlist}
+    watchlist += [w for w in local.get("watchlist", []) if w["code"] not in known]
+    changed = {k: v for k, v in local.get("settings", {}).items() if DEFAULT_SETTINGS.get(k) != v}
+    return {"watchlist": watchlist, "settings": {**remote.get("settings", {}), **changed}}
+
+
+def sync_status() -> dict:
+    """給介面顯示：enabled / state / error / message。"""
+    with _REMOTE_LOCK:
+        cfg = _remote_config()
+        if cfg is None and _REMOTE["state"] != "error":
+            return {"enabled": False, "state": "off", "error": "",
+                    "message": "未設定雲端保存：Streamlit 重啟後，最愛與設定可能遺失。"
+                               "（需在 Secrets 設定 STATE_GITHUB_TOKEN 與 STATE_GITHUB_REPO）"}
+        state = _REMOTE["state"]
+        if state == "error":
+            return {"enabled": cfg is not None, "state": "error", "error": _REMOTE["error"],
+                    "message": f"雲端保存失敗：{_REMOTE['error']}。資料目前只存在本機，重啟前可能遺失。"}
+        if state == "unknown":
+            return {"enabled": True, "state": "unknown", "error": "",
+                    "message": "雲端保存已啟用，尚未與雲端確認（第一次儲存時會同步）。"}
+        return {"enabled": True, "state": state, "error": "",
+                "message": "最愛與設定已自動保存到 GitHub。"}
+
+
+def _restore_from_remote() -> None:
+    """本機沒有設定檔（例如剛重啟）時，從雲端讀回；失敗只記錄狀態、稍後重試，不會覆蓋雲端。"""
+    with _REMOTE_LOCK:
+        cfg = _remote_config()
+        if cfg is None or _REMOTE["state"] in ("synced", "empty"):
+            return
+        if time.time() - _REMOTE["last_attempt"] < REMOTE_RETRY_SECONDS:
+            return
+        _REMOTE["last_attempt"] = time.time()
+        try:
+            data, _sha = remote_store.fetch(cfg)
+        except remote_store.RemoteError as exc:
+            _REMOTE.update(state="error", error=str(exc))
+            logger.warning("雲端設定讀取失敗：%s", exc)
+            return
+        if data is None:
+            _REMOTE.update(state="empty", error="")
+            return
+        os.makedirs(DATA_DIR, exist_ok=True)
+        _write_json_if_changed(_config_file(), data)
+        _REMOTE.update(state="synced", error="", last_payload=data)
+        logger.info("已從雲端還原 %s 檔最愛", len(data.get("watchlist", [])))
+
+
+def _push_config(state: dict) -> None:
+    """本機寫入成功後同步到雲端。任何失敗都記錄為 error 狀態（介面會顯示），本機資料不受影響。"""
+    with _REMOTE_LOCK:
+        cfg = _remote_config()
+        if cfg is None:
+            return
+        payload = _config_payload(state)
+        if _REMOTE["state"] == "synced" and _REMOTE["last_payload"] == payload:
+            return
+        try:
+            if _REMOTE["state"] not in ("synced", "empty"):
+                # 還沒確認過雲端內容：先讀，雲端已有不同資料就合併，避免用空白/部分資料覆蓋
+                remote, _sha = remote_store.fetch(cfg)
+                if remote is not None and remote != payload:
+                    payload = merge_remote_config(remote, payload)
+                    state["watchlist"] = payload["watchlist"]
+                    state["settings"].update(payload["settings"])
+                    os.makedirs(DATA_DIR, exist_ok=True)
+                    _write_json_if_changed(
+                        _config_file(), {"watchlist": state["watchlist"], "settings": state["settings"]})
+            remote_store.push(cfg, payload)
+        except remote_store.RemoteError as exc:
+            _REMOTE.update(state="error", error=str(exc))
+            logger.warning("雲端設定同步失敗：%s", exc)
+            return
+        _REMOTE.update(state="synced", error="", last_payload=payload)
+
+
 def load_state() -> dict:
     state = {
         "watchlist": [],  # [{"code": "2330", "name": "台積電"}]
@@ -121,6 +228,9 @@ def load_state() -> dict:
         "last_run": {},  # 最近一次自動推播的結果
     }
     config = _read_json(_config_file())
+    if config is None:
+        _restore_from_remote()
+        config = _read_json(_config_file())
     runtime = _read_json(_runtime_file())
     if config is None and runtime is None:
         config = runtime = _read_json(_legacy_file())
@@ -148,6 +258,8 @@ def save_state(state: dict, parts=("config", "runtime")) -> None:
                 _runtime_file(),
                 {k: state[k] for k in ("pushed", "closing_done", "last_run")},
             )
+    if "config" in parts:
+        _push_config(state)
 
 
 def update_state(fn, parts=("config", "runtime")) -> dict:
