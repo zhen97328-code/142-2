@@ -849,7 +849,15 @@ def score_stock(code: str, name: str, multiplier: float):
         reasons.append(f"乖離20MA過大({gap:.0f}%)")
 
     institutional_score = 0
-    if inst.get("status") == "合格":
+    institutional_status = inst.get("status", "資料不足")
+    if institutional_status == "合格" and inst.get("date") != a["latest_date"]:
+        # 法人日報盤後才公布；盤中或資料來源落後時，取得的是較早交易日的買賣超。
+        # 不同日期的籌碼與價格不可混為同一筆訊號，因此不計分並明確標示。
+        reasons.append(
+            f"法人資料日期 {inst.get('date')} 與價格資料日期 {a['latest_date']} 不一致，未納入評分"
+        )
+        institutional_status = "日期不符"
+    elif institutional_status == "合格":
         net_ratio = inst["total_net"] / a["latest_vol_ma20"] if a["latest_vol_ma20"] > 0 else 0.0
         if net_ratio >= 0.05:
             institutional_score = 2
@@ -868,7 +876,7 @@ def score_stock(code: str, name: str, multiplier: float):
         "code": code, "name": name, "date": a["latest_date"],
         "close": round(close, 2), "chg": round(chg, 2), "score": score,
         "vol_ratio": round(a["today_vol_ratio"], 2),
-        "institutional_status": inst.get("status", "資料不足"),
+        "institutional_status": institutional_status,
         "institutional_date": inst.get("date", ""),
         "institutional_market": inst.get("market", ""),
         "institutional_source": inst.get("source", ""),
@@ -958,28 +966,88 @@ def send_discord(webhook: str, text: str) -> str:
         return f"Discord ❌ {e}"
 
 
+# 各管道單則訊息上限（需與 send_* 內的截斷長度一致）
+TELEGRAM_LIMIT, LINE_LIMIT, DISCORD_LIMIT = 4000, 4900, 1900
+
+
+def split_message(text: str, limit: int) -> list[str]:
+    """依「每檔股票一個區塊」切成多則訊息，避免超長內容被靜默截斷而漏掉訊號。
+
+    縮排開頭的行屬於上一個區塊；單一區塊本身超過上限時才硬切。
+    """
+    if len(text) <= limit:
+        return [text]
+    blocks: list[str] = []
+    for line in text.split("\n"):
+        if blocks and line[:1] in (" ", "\t"):
+            blocks[-1] += "\n" + line
+        else:
+            blocks.append(line)
+    chunks: list[str] = []
+    current = ""
+    for block in blocks:
+        while len(block) > limit:  # 極端情況：單一區塊過長
+            if current:
+                chunks.append(current)
+                current = ""
+            chunks.append(block[:limit])
+            block = block[limit:]
+        candidate = f"{current}\n{block}" if current else block
+        if len(candidate) <= limit:
+            current = candidate
+        else:
+            chunks.append(current)
+            current = block
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def _send_chunks(label: str, send, text: str, limit: int) -> str:
+    chunks = split_message(text, limit)
+    outcomes = [send(chunk) for chunk in chunks]
+    failed = [o for o in outcomes if "✅" not in o]
+    if not failed:
+        return outcomes[0] if len(outcomes) == 1 else f"{label} ✅（分 {len(outcomes)} 則）"
+    return f"{label} ❌ {len(failed)}/{len(outcomes)} 則失敗：{failed[0]}"
+
+
 def push_message(text: str, cfg: dict) -> list[str]:
     results = []
     if cfg.get("tg_token") and cfg.get("tg_chat"):
-        results.append(send_telegram(cfg["tg_token"], cfg["tg_chat"], text))
+        results.append(_send_chunks(
+            "Telegram", lambda t: send_telegram(cfg["tg_token"], cfg["tg_chat"], t),
+            text, TELEGRAM_LIMIT))
     if cfg.get("line_token") and cfg.get("line_user"):
-        results.append(send_line(cfg["line_token"], cfg["line_user"], text))
+        results.append(_send_chunks(
+            "LINE", lambda t: send_line(cfg["line_token"], cfg["line_user"], t),
+            text, LINE_LIMIT))
     if cfg.get("discord"):
-        results.append(send_discord(cfg["discord"], text))
+        results.append(_send_chunks(
+            "Discord", lambda t: send_discord(cfg["discord"], t), text, DISCORD_LIMIT))
     return results or ["⚠️ 尚未設定任何推播管道"]
 
 
 def format_signals(rows: list[dict], title: str) -> str:
     fav_codes = {w["code"] for w in load_state()["watchlist"]}
     lines = [f"📈 {title}｜{datetime.now(TZ):%m/%d %H:%M}"]
+    today = datetime.now(TZ).strftime("%Y-%m-%d")
     for r in rows:
         star = "⭐" if r["code"] in fav_codes else ""
+        # 讓收到通知的人能自行判斷資料新舊與完整度，而不是只看到分數。
+        data_date = r.get("date", "")
+        date_note = data_date if data_date == today else f"{data_date}（非當日）"
+        inst_status = r.get("institutional_status", "資料不足")
+        inst_note = "法人已納入" if inst_status == "合格" else f"法人未納入（{inst_status}）"
         lines.append(
             f"{star}{r['name']}({r['code']}) 收 {r['close']:.2f}"
             f"（{r['chg']:+.1f}%）分數 {r['score']}\n"
             f"  {r['reasons']}\n"
+            f"  資料日 {date_note}｜{inst_note}\n"
             f"  突破參考 {r['breakout']}｜停損參考 {r['stop']}"
         )
+        if r.get("data_warnings"):
+            lines.append(f"  ⚠️ 資料品質提醒：{r['data_warnings']}")
     lines.append("⚠️ 僅為技術面條件篩選，非投資建議")
     return "\n".join(lines)
 
