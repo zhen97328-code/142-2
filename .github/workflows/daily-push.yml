@@ -6,6 +6,14 @@ name: Daily push
 on:
   schedule:
     - cron: "30 8 * * 1-5"
+  push:            # 開發分支上改到相關程式時，用真實資料乾跑一次（不推播、不寫回紀錄）
+    branches:
+      - improve-data-quality-phase1
+    paths:
+      - cloud_job.py
+      - core.py
+      - remote_store.py
+      - .github/workflows/daily-push.yml
   workflow_dispatch:
     inputs:
       force:
@@ -49,12 +57,19 @@ jobs:
           DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
           LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
           LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
+          EVENT: ${{ github.event_name }}
           FORCE: ${{ inputs.force }}
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
+          # 只有排程會真的推播；手動執行依輸入（預設乾跑）；其他事件（push）一律乾跑
           args=""
-          if [ "$FORCE" = "true" ]; then args="$args --force"; fi
-          if [ "$DRY_RUN" = "true" ]; then args="$args --dry-run"; fi
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            if [ "$FORCE" = "true" ]; then args="$args --force"; fi
+            if [ "$DRY_RUN" != "false" ]; then args="$args --dry-run"; fi
+          elif [ "$EVENT" != "schedule" ]; then
+            args="--force --dry-run"
+          fi
+          echo "event=$EVENT args=[$args]"
           python cloud_job.py $args | tee job.log
           exit "${PIPESTATUS[0]}"
       - name: Summary
