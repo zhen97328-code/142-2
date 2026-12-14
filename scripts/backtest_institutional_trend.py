@@ -24,14 +24,28 @@ from market_calendar import filter_market_frame
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
 SAMPLE = [
+    # 上市：半導體、電子代工、電源/散熱與金融
     ("2330", "台積電", "上市"),
     ("2317", "鴻海", "上市"),
     ("2454", "聯發科", "上市"),
     ("2881", "富邦金", "上市"),
+    ("2882", "國泰金", "上市"),
+    ("2308", "台達電", "上市"),
+    ("2303", "聯電", "上市"),
+    ("2382", "廣達", "上市"),
+    ("2891", "中信金", "上市"),
+    ("3231", "緯創", "上市"),
+    # 上櫃：半導體設計、晶圓/封測與零組件
     ("6488", "環球晶", "上櫃"),
     ("5274", "信驊", "上櫃"),
     ("8299", "群聯", "上櫃"),
     ("3105", "穩懋", "上櫃"),
+    ("5347", "世界", "上櫃"),
+    ("6147", "頎邦", "上櫃"),
+    ("6187", "萬潤", "上櫃"),
+    ("3529", "力旺", "上櫃"),
+    ("3443", "創意", "上櫃"),
+    ("6510", "精測", "上櫃"),
 ]
 FORWARD_WINDOWS = (5, 10, 20)
 
@@ -129,13 +143,13 @@ def _signal_dates(frames):
         dates = set(_date_index(frame).date)
         available = dates if available is None else available.intersection(dates)
     ordered = sorted(available or [])
-    if len(ordered) < 145:
-        raise RuntimeError("樣本共同歷史交易日不足 145 日，無法進行六期且具備前後資料的回測")
-    # Six signal dates spaced 20 trading sessions apart. Their 20-session
+    if len(ordered) < 185:
+        raise RuntimeError("樣本共同歷史交易日不足 185 日，無法進行八期且具備前後資料的回測")
+    # Eight signal dates spaced 20 trading sessions apart. Their 20-session
     # forward-return windows do not overlap, reducing temporal dependence.
     return [
-        ordered[-121], ordered[-101], ordered[-81],
-        ordered[-61], ordered[-41], ordered[-21],
+        ordered[-161], ordered[-141], ordered[-121], ordered[-101],
+        ordered[-81], ordered[-61], ordered[-41], ordered[-21],
     ]
 
 
@@ -160,16 +174,49 @@ def backtest_coverage(detail, signal_dates, expected_codes):
     return coverage, incomplete
 
 
+def append_overall_summary(summary_df):
+    """Append equal-observation aggregate metrics for each strategy."""
+    overall_rows = []
+    for strategy, group in summary_df.groupby("strategy", sort=False):
+        row = {
+            "date": "OVERALL",
+            "strategy": strategy,
+            "selected": "各期 Top 3 合併",
+        }
+        for window in FORWARD_WINDOWS:
+            count_col = f"sample_count_{window}d"
+            return_col = f"avg_ret_{window}d"
+            positive_col = f"positive_rate_{window}d"
+            counts = group[count_col].fillna(0).astype(int)
+            total_count = int(counts.sum())
+            row[count_col] = total_count
+            if total_count:
+                row[return_col] = float(
+                    (group[return_col].fillna(0) * counts).sum() / total_count
+                )
+                row[positive_col] = float(
+                    (group[positive_col].fillna(0) * counts).sum() / total_count
+                )
+            else:
+                row[return_col] = None
+                row[positive_col] = None
+        overall_rows.append(row)
+    return pd.concat([summary_df, pd.DataFrame(overall_rows)], ignore_index=True)
+
+
 def run_backtest():
-    start = (datetime.now(core.TZ) - timedelta(days=240)).strftime("%Y-%m-%d")
+    # Longer history supports eight non-overlapping 20-session forward windows.
+    start = (datetime.now(core.TZ) - timedelta(days=420)).strftime("%Y-%m-%d")
     frames = {}
     symbols = {}
+    failed_price_history = []
     for code, name, market in SAMPLE:
         logging.info("下載 %s %s 歷史股價", code, name)
         yahoo_symbol = f"{code}.TWO" if market == "上櫃" else f"{code}.TW"
         frame, symbol = core.fetch_tw_stock_df(yahoo_symbol, start)
         if frame.empty or symbol is None:
-            logging.warning("%s 股價資料不可用，略過", code)
+            logging.error("%s %s (%s) 股價資料不可用", code, name, yahoo_symbol)
+            failed_price_history.append(f"{code} {name} ({yahoo_symbol})")
             continue
         if isinstance(frame.columns, pd.MultiIndex):
             frame.columns = frame.columns.get_level_values(0)
@@ -184,8 +231,15 @@ def run_backtest():
         frames[code] = frame
         symbols[code] = (name, market, symbol)
 
-    if len(frames) < 6:
-        raise RuntimeError(f"可用股票樣本只有 {len(frames)} 檔，至少需要 6 檔")
+    if failed_price_history:
+        raise RuntimeError(
+            "預先指定的股票樣本有價格歷史缺失，為避免靜默縮小樣本而中止："
+            + "、".join(failed_price_history)
+        )
+    if len(frames) != len(SAMPLE):
+        raise RuntimeError(
+            f"可用股票樣本 {len(frames)}/{len(SAMPLE)} 檔，樣本數不一致，回測中止"
+        )
     dates = _signal_dates(list(frames.values()))
     logging.info("回測訊號日期：%s", ", ".join(str(d) for d in dates))
 
@@ -262,7 +316,7 @@ def run_backtest():
                 row[f"sample_count_{window}d"] = int(len(values))
             summary.append(row)
 
-    summary_df = pd.DataFrame(summary)
+    summary_df = append_overall_summary(pd.DataFrame(summary))
     summary_path = Path("institutional_trend_backtest_summary.csv")
     summary_df.to_csv(summary_path, index=False, encoding="utf-8-sig")
     coverage_by_date, incomplete_dates = backtest_coverage(
