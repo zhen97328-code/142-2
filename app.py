@@ -22,14 +22,39 @@ S = state["settings"]
 # ------------------------------------------------------------
 # 快取（避免每次操作都重抓資料）
 # ------------------------------------------------------------
+class _NotCacheable(Exception):
+    """st.cache_data 不會快取例外；用它避免把暫時性的失敗結果快取數分鐘。"""
+
+
 @st.cache_data(ttl=300, show_spinner=False)
+def _cached_history(code: str, start: str):
+    df, symbol = core.fetch_tw_stock_df(code, start)
+    if df.empty or not symbol:
+        raise _NotCacheable("no price data")
+    return df, symbol
+
+
 def cached_history(code: str, start: str):
-    return core.fetch_tw_stock_df(code, start)
+    try:
+        return _cached_history(code, start)
+    except _NotCacheable:
+        return pd.DataFrame(), None
 
 
 @st.cache_data(ttl=900, show_spinner=False)
+def _cached_news(code: str, name: str | None):
+    result = core.fetch_and_summarize_news(code, stock_name=name, limit=6)
+    if result.get("error"):
+        raise _NotCacheable(result["error"])
+    return result
+
+
 def cached_news(code: str, name: str | None):
-    return core.fetch_and_summarize_news(code, stock_name=name, limit=6)
+    try:
+        return _cached_news(code, name)
+    except _NotCacheable:
+        # 失敗時直接再查一次（不經快取），把原始錯誤訊息回給畫面
+        return core.fetch_and_summarize_news(code, stock_name=name, limit=6)
 
 
 # ------------------------------------------------------------
@@ -126,7 +151,9 @@ def make_chart(a: dict, mult: float):
     return fig
 
 
-def render_stock(code: str, name: str | None, mult: float) -> bool:
+def render_stock(code: str, name: str | None, mult: float, key_prefix: str) -> bool:
+    """key_prefix：每個分頁唯一。查詢頁與我的最愛頁可能同時顯示同一檔股票，
+    若 widget / 圖表的 key 相同，Streamlit 會中止整個腳本，後面的分頁全部空白。"""
     start = (datetime.now(core.TZ) - timedelta(days=400)).strftime("%Y-%m-%d")
     with st.spinner("取得資料中…"):
         df, symbol = cached_history(code, start)
@@ -168,7 +195,7 @@ def render_stock(code: str, name: str | None, mult: float) -> bool:
     with st.expander("法人歷史趨勢（實驗分析，不納入選股排名）"):
         inst = core.institutional.fetch_institutional_snapshot(code)
         trend_key = f"institutional_trend_{core.norm_code(code)}"
-        if st.button("載入近 20 個交易日法人趨勢", key=f"load_{trend_key}"):
+        if st.button("載入近 20 個交易日法人趨勢", key=f"{key_prefix}_load_{trend_key}"):
             if inst.get("status") == "合格":
                 with st.spinner("查詢官方歷史法人日報，首次載入可能需要一些時間…"):
                     st.session_state[trend_key] = institutional_history.fetch_institutional_trend(
@@ -207,6 +234,7 @@ def render_stock(code: str, name: str | None, mult: float) -> bool:
 
     st.plotly_chart(
         make_chart(a, mult),
+        key=f"{key_prefix}_chart_{core.norm_code(code)}",
         config={"displayModeBar": False, "scrollZoom": False, "doubleClick": False},
     )
 
@@ -310,7 +338,7 @@ with tab_query:
     cur = st.session_state.get("current")
     if cur:
         code, name = cur
-        if render_stock(code, name, multiplier):
+        if render_stock(code, name, multiplier, "query"):
             in_fav = any(w["code"] == core.norm_code(code) for w in core.load_state()["watchlist"])
             if in_fav:
                 st.success("⭐ 已在我的最愛")
@@ -364,7 +392,7 @@ with tab_fav:
 
         st.divider()
         view = st.selectbox("查看個股分析", list(names), format_func=fmt)
-        render_stock(view, names[view], multiplier)
+        render_stock(view, names[view], multiplier, "fav")
 
 # ---------- 潛力股掃描 ----------
 with tab_scan:
