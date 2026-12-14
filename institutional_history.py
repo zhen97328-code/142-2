@@ -392,6 +392,30 @@ def _fetch_day(market, day):
     return result
 
 
+def fetch_market_days(market, days, repair_passes=2, repair_cooldown=15.0, max_workers=2):
+    """Fetch whole-market reports for several sessions; return {day: result}.
+
+    Each report covers every stock in the market, so a multi-stock backtest should
+    fetch each (market, day) once here and read per-stock rows from the results.
+    Transient failures (timeouts, 5xx/52x) get serial re-fetches after a cooldown;
+    days that still fail keep their error and are never filled in.
+    """
+    days = list(days)
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        results = dict(executor.map(lambda day: (day, _fetch_day(market, day)), days))
+    for _ in range(max(0, int(repair_passes))):
+        retry_days = [d for d in days if not results[d]["ok"] and results[d].get("retryable")]
+        if not retry_days:
+            break
+        LOGGER.info("%s 法人歷史資料 %s 個日期暫時失敗，冷卻 %.0f 秒後重新查詢",
+                    market, len(retry_days), repair_cooldown)
+        time.sleep(repair_cooldown)
+        for day in retry_days:
+            _forget_failure(market, day)
+            results[day] = _fetch_day(market, day)
+    return results
+
+
 def _streak(values):
     count = 0
     for value in values:
@@ -461,21 +485,9 @@ def fetch_institutional_trend(stock_code, market, days=20, end_date=None, sessio
         # Historical backtests may need many market sessions. Fetch a small,
         # bounded number concurrently so transient slow responses do not make
         # the entire 20-session window exceed the workflow time limit.
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            day_results = dict(executor.map(lambda day: (day, _fetch_day(market, day)), target_dates))
-        # Transient upstream failures (timeouts, 5xx/52x) are retried serially
-        # after a pause instead of silently dropping the stock from the sample.
-        for _ in range(max(0, int(repair_passes))):
-            retry_days = [d for d in target_dates
-                          if not day_results[d]["ok"] and day_results[d].get("retryable")]
-            if not retry_days:
-                break
-            LOGGER.info("%s 法人歷史資料 %s 個日期暫時失敗，冷卻 %.0f 秒後重新查詢",
-                        market, len(retry_days), repair_cooldown)
-            time.sleep(repair_cooldown)
-            for day in retry_days:
-                _forget_failure(market, day)
-                day_results[day] = _fetch_day(market, day)
+        day_results = fetch_market_days(
+            market, target_dates, repair_passes=repair_passes, repair_cooldown=repair_cooldown,
+        )
         for day in target_dates:
             day_result = day_results[day]
             if not day_result["ok"]:
