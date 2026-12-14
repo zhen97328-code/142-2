@@ -177,11 +177,14 @@ def _fetch_day(market, day):
             return result
         except requests.exceptions.RequestException as exc:
             last_error = str(exc)
+            # Some exchange gateways return an empty/non-JSON body with HTTP 200.
+            # requests.JSONDecodeError is also a RequestException, so explicitly
+            # treat ValueError-compatible decode failures as transient and retry.
             retryable = isinstance(exc, (
                 requests.exceptions.Timeout,
                 requests.exceptions.ConnectionError,
                 requests.exceptions.ChunkedEncodingError,
-            ))
+            )) or isinstance(exc, ValueError)
             if isinstance(exc, requests.exceptions.HTTPError):
                 status_code = getattr(getattr(exc, "response", None), "status_code", None)
                 retryable = status_code == 429 or (status_code is not None and status_code >= 500)
@@ -192,9 +195,9 @@ def _fetch_day(market, day):
             if response_obj is not None:
                 retry_after = getattr(response_obj, "headers", {}).get("Retry-After")
             try:
-                delay = min(5.0, max(0.0, float(retry_after))) if retry_after else 0.5 * (2 ** attempt)
+                delay = min(8.0, max(0.0, float(retry_after))) if retry_after else 1.0 * (2 ** attempt)
             except (TypeError, ValueError):
-                delay = 0.5 * (2 ** attempt)
+                delay = 1.0 * (2 ** attempt)
             time.sleep(delay)
         except (ValueError, TypeError, KeyError) as exc:
             # Schema/date/JSON problems are data-quality failures, not transient
@@ -275,7 +278,7 @@ def fetch_institutional_trend(stock_code, market, days=20, end_date=None, sessio
         # Historical backtests may need many market sessions. Fetch a small,
         # bounded number concurrently so transient slow responses do not make
         # the entire 20-session window exceed the workflow time limit.
-        with ThreadPoolExecutor(max_workers=4) as executor:
+        with ThreadPoolExecutor(max_workers=2) as executor:
             day_results = executor.map(lambda day: (day, _fetch_day(market, day)), target_dates)
             for day, day_result in day_results:
                 if not day_result["ok"]:
