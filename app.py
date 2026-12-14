@@ -73,18 +73,39 @@ with st.sidebar:
     interval = st.slider("常駐模式：盤中掃描間隔（分）", 10, 120, int(S["interval"]), step=5)
     tg_chat = st.text_input("Telegram Chat ID", value=S.get("tg_chat", ""))
 
+    st.subheader("🔎 結果篩選")
+    st.caption("只用可查證的事實縮小範圍，不會改變分數。")
+    market = st.selectbox(
+        "市場別", core.MARKET_OPTIONS,
+        index=core.MARKET_OPTIONS.index(S["market"]) if S.get("market") in core.MARKET_OPTIONS else 0,
+    )
+    min_price = st.number_input("最低收盤價（0＝不限）", 0.0, 100000.0, float(S.get("min_price", 0.0)), step=10.0)
+    max_price = st.number_input("最高收盤價（0＝不限）", 0.0, 100000.0, float(S.get("max_price", 0.0)), step=10.0)
+    min_lots = st.number_input(
+        "最低 20 日均量（張，0＝不限）", 0, 10_000_000, int(S.get("min_avg_lots", 0)), step=100,
+    )
+    st.caption(f"另外，20 日均量低於 {core.MIN_AVG_VOLUME // 1000} 張的股票一律不列入掃描。")
+    filters = {"market": market, "min_price": min_price, "max_price": max_price, "min_avg_lots": min_lots}
+    filter_errors = core.validate_scan_filters(filters)
+    if filter_errors:
+        st.error("篩選條件有誤：" + "；".join(filter_errors))
+
     if st.button("💾 儲存設定（排程程式會讀取）"):
-        core.save_settings(
-            {
-                "pool": pool, "top_n": top_n, "min_score": min_score,
-                "multiplier": multiplier, "interval": interval, "tg_chat": tg_chat.strip(),
-            }
-        )
-        st.success("已儲存")
+        if filter_errors:
+            st.error("篩選條件有誤，未儲存。")
+        else:
+            core.save_settings(
+                {
+                    "pool": pool, "top_n": top_n, "min_score": min_score,
+                    "multiplier": multiplier, "interval": interval, "tg_chat": tg_chat.strip(),
+                    **filters,
+                }
+            )
+            st.success("已儲存")
 
 cfg = {
     "pool": pool, "top_n": top_n, "min_score": min_score,
-    "multiplier": multiplier, "interval": interval,
+    "multiplier": multiplier, "interval": interval, **filters,
     "tg_token": core.get_secret("TELEGRAM_TOKEN"),
     "tg_chat": tg_chat.strip() or core.get_secret("TELEGRAM_CHAT_ID"),
     "discord": core.get_secret("DISCORD_WEBHOOK"),
@@ -293,6 +314,7 @@ def scan_table(df: pd.DataFrame) -> pd.DataFrame:
             "code": "代號", "name": "名稱", "date": "日期", "close": "收盤",
             "chg": "漲跌%", "score": "分數", "vol_ratio": "量比",
             "reasons": "訊號", "breakout": "突破參考", "stop": "停損參考",
+            "market": "市場", "avg_volume": "20日均量(股)",
             "data_source": "資料來源", "data_status": "資料日期狀態",
             "data_quality": "資料品質", "data_age_days": "資料距今天數",
             "data_age_trading_days": "經過交易日數", "data_calendar_status": "行事曆依據",
@@ -396,11 +418,21 @@ with tab_fav:
 
 # ---------- 潛力股掃描 ----------
 with tab_scan:
+    validation = core.load_validation_status()
+    if validation:
+        with st.expander("📊 這個排名可信嗎？歷史驗證結果", expanded=True):
+            st.warning(validation["headline"])
+            for line in validation.get("details", []):
+                st.markdown(f"- {line}")
+            st.caption(f"驗證日期：{validation.get('as_of', '?')}｜{validation.get('source', '')}")
     st.write(
         f"目前設定：**{pool}**"
         + (f"（成交值前 {top_n} 名）" if pool != "我的最愛" else "")
         + f"｜最低分數 **{min_score}**｜爆量倍數 **{multiplier}**"
     )
+    condition = core.describe_scan_filters(filters)
+    if condition and not filter_errors:
+        st.write(f"結果篩選：**{condition}**")
     push_now = st.checkbox("掃描後同時推播結果")
     if st.button("🚀 立即掃描", type="primary"):
         items = core.get_candidate_pool(pool, top_n)
@@ -413,10 +445,23 @@ with tab_scan:
             st.session_state["scan_time"] = datetime.now(core.TZ).strftime("%m/%d %H:%M")
             st.session_state["scan_push"] = None
             if push_now and not df_scan.empty:
-                _, res = core.push_signals(cfg, df_scan, dedupe=False, title="潛力股掃描結果")
-                st.session_state["scan_push"] = res
+                if filter_errors:
+                    st.session_state["scan_push"] = ["篩選條件有誤，未推播：" + "；".join(filter_errors)]
+                else:
+                    _, res = core.push_signals(
+                        cfg, core.apply_scan_filters(df_scan, filters), dedupe=False, title="潛力股掃描結果"
+                    )
+                    st.session_state["scan_push"] = res
 
     df_scan = st.session_state.get("scan_df")
+    if df_scan is not None and filter_errors:
+        st.error("篩選條件有誤，無法顯示結果：" + "；".join(filter_errors))
+        df_scan = None
+    elif df_scan is not None:
+        # 篩選在顯示時套用，調整條件不必重新掃描；統計仍以篩選前的完整掃描為準
+        raw_stats = df_scan.attrs.get("scan_stats", {})
+        df_scan = core.apply_scan_filters(df_scan, filters)
+        df_scan.attrs["scan_stats"] = {**raw_stats, **df_scan.attrs.get("scan_stats", {})}
     if df_scan is not None:
         stats = df_scan.attrs.get("scan_stats", {})
         if stats:
@@ -427,6 +472,7 @@ with tab_scan:
                 f"資料不足/流動性排除 {stats.get('excluded', 0)} 檔｜"
                 f"分析錯誤 {stats.get('errors', 0)} 檔｜"
                 f"品質提醒 {stats.get('quality_warnings', 0)} 檔"
+                + (f"｜依篩選條件排除 {stats.get('filtered_out', 0)} 檔" if condition else "")
             )
         if df_scan.empty:
             st.warning("沒有取得可用資料；請檢查資料來源、網路狀態或候選股票清單。")

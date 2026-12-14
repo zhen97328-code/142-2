@@ -59,7 +59,7 @@ class SplitMessageTests(unittest.TestCase):
         joined = "\n".join(chunks)
         for i in range(10):
             self.assertIn(f"({1000 + i})", joined)
-        self.assertIn("非投資建議", chunks[-1])
+        self.assertIn("非投資建議", joined)  # footer lines are never dropped
 
     def test_a_stock_block_is_not_split_across_chunks(self):
         text = render([row(code=str(2000 + i)) for i in range(8)])

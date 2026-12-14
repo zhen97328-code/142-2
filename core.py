@@ -34,7 +34,14 @@ DEFAULT_SETTINGS = {
     "top_n": 50,
     "min_score": 4,
     "multiplier": 2.0,
+    # 掃描結果篩選（客觀事實條件；0 代表不限制）
+    "market": "全部",
+    "min_price": 0.0,
+    "max_price": 0.0,
+    "min_avg_lots": 0,
 }
+MARKET_OPTIONS = ["全部", "上市", "上櫃"]
+VALIDATION_STATUS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "validation_status.json")
 
 # 常見股票備援對照表（API 無法連線時使用）
 FALLBACK_NAME_TO_CODE = {
@@ -908,6 +915,8 @@ def score_stock(code: str, name: str, multiplier: float):
         "institutional_total_net": inst.get("total_net"),
         "institutional_score": institutional_score,
         "data_source": _symbol,
+        "market": symbol_market(_symbol),
+        "avg_volume": round(a["latest_vol_ma20"]),
         "data_status": "最新交易日" if a["latest_date"] == datetime.now(TZ).strftime("%Y-%m-%d") else "非當日資料",
         "data_quality": quality["status"],
         "data_age_days": quality["age_days"],
@@ -917,6 +926,88 @@ def score_stock(code: str, name: str, multiplier: float):
         "reasons": "、".join(reasons) if reasons else "無明顯訊號",
         "breakout": a["breakout_price"], "stop": a["stop_breakout"],
     }
+
+
+def load_validation_status(path: str | None = None) -> dict | None:
+    """讀取最近一次策略歷史驗證的摘要（網頁與推播共用同一份文字）；檔案缺漏或格式不符回傳 None。"""
+    data = _read_json(path or VALIDATION_STATUS_FILE)
+    if not isinstance(data, dict) or not data.get("headline"):
+        return None
+    return data
+
+
+def symbol_market(symbol) -> str:
+    """由 Yahoo 代號後綴判斷市場：.TWO 為上櫃，其餘（.TW）為上市。"""
+    return "上櫃" if str(symbol or "").upper().endswith(".TWO") else "上市"
+
+
+def validate_scan_filters(filters: dict) -> list[str]:
+    """回傳條件錯誤清單（空清單代表有效）。"""
+    errors = []
+    market = filters.get("market", "全部")
+    if market not in MARKET_OPTIONS:
+        errors.append(f"市場別必須是 {'、'.join(MARKET_OPTIONS)}")
+    try:
+        min_price = float(filters.get("min_price") or 0)
+        max_price = float(filters.get("max_price") or 0)
+        min_lots = float(filters.get("min_avg_lots") or 0)
+    except (TypeError, ValueError):
+        return errors + ["價格與均量條件必須是數字"]
+    if min_price < 0 or max_price < 0 or min_lots < 0:
+        errors.append("價格與均量條件不可為負數")
+    if min_price > 0 and max_price > 0 and min_price > max_price:
+        errors.append("最低價不可高於最高價")
+    return errors
+
+
+def apply_scan_filters(df: pd.DataFrame, filters: dict) -> pd.DataFrame:
+    """依市場別、收盤價區間、20 日均量篩選掃描結果。
+
+    缺少所需欄位資料的股票不會被當成符合條件，而是被排除並計入 filtered_out。
+    條件矛盾（例如最低價高於最高價）直接拋出 ValueError，不靜默忽略。
+    """
+    errors = validate_scan_filters(filters)
+    if errors:
+        raise ValueError("；".join(errors))
+    if df.empty:
+        return df
+    mask = pd.Series(True, index=df.index)
+    market = filters.get("market", "全部")
+    if market != "全部":
+        mask &= df["market"].eq(market) if "market" in df else False
+    min_price = float(filters.get("min_price") or 0)
+    max_price = float(filters.get("max_price") or 0)
+    if min_price > 0:
+        mask &= (df["close"] >= min_price).fillna(False)
+    if max_price > 0:
+        mask &= (df["close"] <= max_price).fillna(False)
+    min_lots = float(filters.get("min_avg_lots") or 0)
+    if min_lots > 0:
+        mask &= (df["avg_volume"] >= min_lots * 1000).fillna(False) if "avg_volume" in df else False
+    result = df[mask].reset_index(drop=True)
+    result.attrs = dict(df.attrs)
+    stats = dict(df.attrs.get("scan_stats", {}))
+    stats["filtered_out"] = len(df) - len(result)
+    result.attrs["scan_stats"] = stats
+    return result
+
+
+def describe_scan_filters(filters: dict) -> str:
+    """給畫面與推播用的條件說明；沒有任何條件時回傳空字串。"""
+    parts = []
+    if filters.get("market", "全部") != "全部":
+        parts.append(filters["market"])
+    min_price = float(filters.get("min_price") or 0)
+    max_price = float(filters.get("max_price") or 0)
+    if min_price > 0 and max_price > 0:
+        parts.append(f"收盤價 {min_price:g}~{max_price:g}")
+    elif min_price > 0:
+        parts.append(f"收盤價 ≥ {min_price:g}")
+    elif max_price > 0:
+        parts.append(f"收盤價 ≤ {max_price:g}")
+    if float(filters.get("min_avg_lots") or 0) > 0:
+        parts.append(f"20日均量 ≥ {int(float(filters['min_avg_lots']))} 張")
+    return "、".join(parts)
 
 
 def scan_pool(pool, multiplier: float, workers: int = 6) -> pd.DataFrame:
@@ -1071,6 +1162,9 @@ def format_signals(rows: list[dict], title: str) -> str:
         if r.get("data_warnings"):
             lines.append(f"  ⚠️ 資料品質提醒：{r['data_warnings']}")
     lines.append("⚠️ 僅為技術面條件篩選，非投資建議")
+    status = load_validation_status()
+    if status and status.get("short"):
+        lines.append(f"📊 {status['short']}（驗證日 {status.get('as_of', '?')}）")
     return "\n".join(lines)
 
 
@@ -1131,16 +1225,22 @@ def scheduled_run(cfg: dict, force: bool = False):
         return "idle", "非推播時段"
 
     pool = get_candidate_pool(cfg["pool"], cfg["top_n"])
-    df = scan_pool(pool, cfg["multiplier"])
+    scanned = scan_pool(pool, cfg["multiplier"])
+    # 篩選只決定推播哪些；「是否取得當日資料」必須看篩選前的完整掃描結果，
+    # 否則條件太嚴（篩到 0 檔）會被誤判成沒資料而整個下午重複重試。
+    df = apply_scan_filters(scanned, cfg)
     sig, results = push_signals(cfg, df, dedupe=dedupe, title=title, require_today=req_today)
 
     if mode == "closing":
         # 僅在取得當日有效行情時標記完成；空資料或舊資料應保留重試機會。
-        has_today_data = not df.empty and (df["date"] == today).any()
+        has_today_data = not scanned.empty and (scanned["date"] == today).any()
         if has_today_data:
             update_state(lambda s: s.update(closing_done=today), parts=("runtime",))
 
-    summary = f"{title}：掃描 {len(df)} 檔，達標 {len(sig)} 檔｜" + "、".join(results)
+    condition = describe_scan_filters(cfg)
+    summary = (f"{title}：掃描 {len(scanned)} 檔"
+               + (f"，篩選（{condition}）後 {len(df)} 檔" if condition else "")
+               + f"，達標 {len(sig)} 檔｜" + "、".join(results))
     update_state(
         lambda s: s.update(last_run={"time": now.strftime("%Y-%m-%d %H:%M"), "summary": summary}),
         parts=("runtime",),

@@ -233,5 +233,134 @@ class AppSmokeTests(unittest.TestCase):
         self.assertHealthy(at)
         self.assertTrue(any("法人資料目前不可用" in w.value for w in at.warning))
 
+    # ---- 結果篩選與驗證提示 --------------------------------------------------
+    def scan_once(self, set_filters=None, extra=()):
+        """Open the app, adjust sidebar widgets (which exist only after the first run), then scan."""
+        at = self.run_app(codes=("2330",), current=None, extra_patches=[
+            patch.object(core, "get_candidate_pool", return_value=[("2330", "台積電")]), *extra])
+        if set_filters:
+            set_filters(at)
+            at.run()
+        self.button(at, "🚀 立即掃描").click().run()
+        return at
+
+    @staticmethod
+    def market_box(at):
+        return next(s for s in at.selectbox if s.label == "市場別")
+
+    @staticmethod
+    def number(at, label):
+        return next(n for n in at.number_input if n.label.startswith(label))
+
+    def test_scan_without_filters_keeps_the_stock(self):
+        at = self.scan_once()
+        self.assertHealthy(at)
+        self.assertGreaterEqual(len(at.dataframe), 1)
+        self.assertNotIn("依篩選條件排除", " ".join(c.value for c in at.caption))
+
+    def test_market_filter_removes_other_market_and_says_so(self):
+        # fixtures resolve to 2330.TW (上市)
+        at = self.scan_once(lambda a: self.market_box(a).set_value("上櫃"))
+        self.assertHealthy(at)
+        captions = " ".join(c.value for c in at.caption)
+        self.assertIn("依篩選條件排除 1 檔", captions)
+
+    def test_matching_market_filter_keeps_the_stock(self):
+        at = self.scan_once(lambda a: self.market_box(a).set_value("上市"))
+        self.assertHealthy(at)
+        self.assertIn("依篩選條件排除 0 檔", " ".join(c.value for c in at.caption))
+        self.assertGreaterEqual(len(at.dataframe), 1)
+
+    def test_price_filter_excludes_out_of_range(self):
+        at = self.scan_once(lambda a: self.number(a, "最低收盤價").set_value(100000.0))
+        self.assertHealthy(at)
+        self.assertIn("依篩選條件排除 1 檔", " ".join(c.value for c in at.caption))
+
+    def test_volume_filter_excludes_thin_stock(self):
+        # fixture average volume is 1,000 lots
+        at = self.scan_once(lambda a: self.number(a, "最低 20 日均量").set_value(5000))
+        self.assertHealthy(at)
+        self.assertIn("依篩選條件排除 1 檔", " ".join(c.value for c in at.caption))
+
+    def test_changing_filters_does_not_need_a_new_scan(self):
+        at = self.scan_once()
+        self.number(at, "最低收盤價").set_value(100000.0).run()
+        self.assertHealthy(at)
+        self.assertIn("依篩選條件排除 1 檔", " ".join(c.value for c in at.caption))
+
+    def test_invalid_filter_shows_error_and_blocks_save_and_results(self):
+        def invalid(at):
+            self.number(at, "最低收盤價").set_value(500.0)
+            self.number(at, "最高收盤價").set_value(100.0)
+        at = self.scan_once(invalid)
+        self.assertHealthy(at)
+        self.assertTrue(any("篩選條件有誤" in e.value for e in at.error))
+        scan_tables = [d for d in at.dataframe if "分數" in list(d.value.columns)]
+        self.assertEqual(scan_tables, [], "invalid filters must not silently show results")
+        with patch.object(core, "save_settings") as save:
+            self.button(at, "💾 儲存設定（排程程式會讀取）").click().run()
+            save.assert_not_called()
+
+    def test_valid_filters_are_saved_with_the_settings(self):
+        at = self.run_app(codes=("2330",), current=None)
+        self.market_box(at).set_value("上櫃")
+        self.number(at, "最低收盤價").set_value(20.0)
+        with patch.object(core, "save_settings") as save:
+            self.button(at, "💾 儲存設定（排程程式會讀取）").click().run()
+            save.assert_called_once()
+            saved = save.call_args[0][0]
+        self.assertEqual(saved["market"], "上櫃")
+        self.assertEqual(saved["min_price"], 20.0)
+
+    def test_invalid_filter_blocks_push_after_scan(self):
+        def invalid(at):
+            self.number(at, "最低收盤價").set_value(500.0)
+            self.number(at, "最高收盤價").set_value(100.0)
+            at.checkbox[0].check()
+        with patch.object(core, "push_signals", return_value=(pd.DataFrame(), ["✅"])) as push:
+            at = self.scan_once(invalid)
+            push.assert_not_called()
+        self.assertHealthy(at)
+
+    def test_push_after_scan_uses_the_filtered_results(self):
+        def exclude_everything(at):
+            self.market_box(at).set_value("上櫃")   # fixture stock is 上市
+            at.checkbox[0].check()
+        with patch.object(core, "push_signals", return_value=(pd.DataFrame(), ["✅"])) as push:
+            at = self.scan_once(exclude_everything)
+            push.assert_called_once()
+            pushed_df = push.call_args[0][1]
+        self.assertHealthy(at)
+        self.assertEqual(len(pushed_df), 0, "pushed results must respect the filters")
+
+    def test_push_after_scan_without_filters_sends_the_stock(self):
+        with patch.object(core, "push_signals", return_value=(pd.DataFrame(), ["✅"])) as push:
+            at = self.scan_once(lambda a: a.checkbox[0].check())
+            pushed_df = push.call_args[0][1]
+        self.assertHealthy(at)
+        self.assertEqual(len(pushed_df), 1)
+
+    def test_validation_notice_is_shown_on_the_scan_tab(self):
+        status = {"headline": "測試用驗證結論", "details": ["細節一", "細節二"],
+                  "as_of": "2026-01-01", "source": "測試來源"}
+        at = self.run_app(codes=("2330",), current=None,
+                          extra_patches=[patch.object(core, "load_validation_status", return_value=status)])
+        self.assertHealthy(at)
+        self.assertTrue(any("測試用驗證結論" in w.value for w in at.warning))
+        self.assertTrue(any("細節一" in m.value for m in at.markdown))
+
+    def test_missing_validation_status_does_not_crash(self):
+        at = self.run_app(codes=("2330",), current=None,
+                          extra_patches=[patch.object(core, "load_validation_status", return_value=None)])
+        self.assertHealthy(at)
+        self.assertEqual(len(at.tabs), 4)
+
+    def test_real_validation_file_is_shown(self):
+        at = self.run_app(codes=("2330",), current=None)
+        self.assertHealthy(at)
+        status = core.load_validation_status()
+        self.assertIsNotNone(status)
+        self.assertTrue(any(status["headline"] in w.value for w in at.warning))
+
 if __name__ == "__main__":
     unittest.main()
