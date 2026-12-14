@@ -12,6 +12,8 @@ from scripts.backtest_institutional_trend import (
     trend_shadow_score,
     _signal_dates,
     backtest_coverage,
+    append_overall_summary,
+    SAMPLE,
 )
 
 
@@ -42,20 +44,49 @@ class InstitutionalTrendBacktestTests(unittest.TestCase):
         self.assertAlmostEqual(result["ret_10d"], 0.10)
         self.assertAlmostEqual(result["ret_20d"], 0.20)
 
-    def test_signal_dates_select_six_non_overlapping_20_session_windows(self):
-        index = pd.bdate_range("2026-01-01", periods=160)
+    def test_sample_covers_twenty_stocks_across_both_markets(self):
+        self.assertEqual(len(SAMPLE), 20)
+        self.assertEqual(sum(1 for _, _, market in SAMPLE if market == "上市"), 10)
+        self.assertEqual(sum(1 for _, _, market in SAMPLE if market == "上櫃"), 10)
+
+    def test_signal_dates_select_eight_non_overlapping_20_session_windows(self):
+        index = pd.bdate_range("2026-01-01", periods=200)
         data = pd.DataFrame({"Close": [100.0] * len(index)}, index=index)
         dates = _signal_dates([data])
-        self.assertEqual(len(dates), 6)
+        self.assertEqual(len(dates), 8)
         positions = [index.get_loc(pd.Timestamp(day)) for day in dates]
-        self.assertEqual([b - a for a, b in zip(positions, positions[1:])], [20] * 5)
+        self.assertEqual([b - a for a, b in zip(positions, positions[1:])], [20] * 7)
         self.assertEqual(positions[-1], len(index) - 21)
+        self.assertGreaterEqual(positions[0], 24)
 
     def test_signal_dates_require_enough_history_for_all_windows(self):
-        index = pd.bdate_range("2026-01-01", periods=144)
+        index = pd.bdate_range("2026-01-01", periods=184)
         data = pd.DataFrame({"Close": [100.0] * len(index)}, index=index)
-        with self.assertRaisesRegex(RuntimeError, "145"):
+        with self.assertRaisesRegex(RuntimeError, "185"):
             _signal_dates([data])
+
+    def test_overall_summary_uses_all_selected_observations(self):
+        rows = []
+        for strategy in ("原始分數", "加入法人趨勢影子分數"):
+            rows.extend([
+                {
+                    "date": "2026-01-01", "strategy": strategy, "selected": "A,B",
+                    "avg_ret_5d": 0.10, "positive_rate_5d": 1.0, "sample_count_5d": 2,
+                    "avg_ret_10d": 0.20, "positive_rate_10d": 1.0, "sample_count_10d": 2,
+                    "avg_ret_20d": 0.30, "positive_rate_20d": 1.0, "sample_count_20d": 2,
+                },
+                {
+                    "date": "2026-02-01", "strategy": strategy, "selected": "C,D",
+                    "avg_ret_5d": -0.05, "positive_rate_5d": 0.0, "sample_count_5d": 2,
+                    "avg_ret_10d": -0.10, "positive_rate_10d": 0.0, "sample_count_10d": 2,
+                    "avg_ret_20d": -0.15, "positive_rate_20d": 0.0, "sample_count_20d": 2,
+                },
+            ])
+        result = append_overall_summary(pd.DataFrame(rows))
+        overall = result[result["date"] == "OVERALL"].iloc[0]
+        self.assertEqual(overall["sample_count_5d"], 4)
+        self.assertAlmostEqual(overall["avg_ret_5d"], 0.025)
+        self.assertAlmostEqual(overall["positive_rate_5d"], 0.5)
 
     def test_backtest_coverage_requires_every_expected_stock_per_date(self):
         detail = pd.DataFrame([
