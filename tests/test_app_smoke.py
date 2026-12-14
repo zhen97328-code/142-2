@@ -421,5 +421,40 @@ class AppSmokeTests(unittest.TestCase):
         self.assertHealthy(at)
         self.assertEqual(len(at.tabs), 4)
 
+    # ---- 自動推播紀錄（GitHub Actions 寫入雲端）----------------------------------
+    def cloud_last_run(self, runtime=None, error=None, local_last=None):
+        extra = [patch.object(core, "fetch_cloud_runtime", return_value=(runtime, error))]
+        if local_last is not None:
+            base = fake_state(("2330",))
+            extra.append(patch.object(core, "load_state", side_effect=lambda: {**base(), "last_run": local_last}))
+        at = self.run_app(codes=("2330",), current=None, extra_patches=extra)
+        self.assertHealthy(at)
+        return at
+
+    def test_cloud_run_success_is_shown(self):
+        at = self.cloud_last_run({"last_run": {"time": "2026-12-15 16:31", "summary": "盤後總結：達標 3 檔",
+                                               "status": "ok"}})
+        text = " ".join(m.value for m in at.markdown)
+        self.assertIn("2026-12-15 16:31", text)
+        self.assertIn("盤後總結：達標 3 檔", text)
+        self.assertFalse(any("沒有完整成功" in e.value for e in at.error))
+
+    def test_cloud_run_failure_is_shown_as_an_error(self):
+        at = self.cloud_last_run({"last_run": {"time": "2026-12-15 16:31", "summary": "x", "status": "push_failed"}})
+        self.assertTrue(any("沒有完整成功" in e.value and "推播失敗" in e.value for e in at.error))
+
+    def test_unreadable_cloud_record_is_a_warning_not_silence(self):
+        at = self.cloud_last_run(None, error="GitHub 回應 401：權杖無效或已過期")
+        self.assertTrue(any("無法讀取雲端的自動推播紀錄" in w.value for w in at.warning))
+
+    def test_no_record_anywhere_explains_how_pushes_run(self):
+        at = self.cloud_last_run(None, None)
+        self.assertTrue(any("GitHub Actions" in i.value for i in at.info))
+
+    def test_local_record_is_used_when_cloud_has_none(self):
+        at = self.cloud_last_run(None, None, local_last={"time": "2026-12-14 10:00", "summary": "本機紀錄", "status": "ok"})
+        self.assertIn("本機紀錄", " ".join(m.value for m in at.markdown) + " ".join(
+            m.value for m in at.main.markdown if hasattr(m, "value")))
+
 if __name__ == "__main__":
     unittest.main()

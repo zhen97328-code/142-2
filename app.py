@@ -22,6 +22,26 @@ S = state["settings"]
 # ------------------------------------------------------------
 # 快取（避免每次操作都重抓資料）
 # ------------------------------------------------------------
+class _CloudRuntimeFailed(Exception):
+    pass
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def _cached_cloud_runtime():
+    data, error = core.fetch_cloud_runtime()
+    if error:
+        raise _CloudRuntimeFailed(error)  # 失敗不快取，下次操作會重試
+    return data
+
+
+def cloud_runtime():
+    """回傳 (紀錄, 錯誤)；雲端保存未啟用時為 (None, None)。"""
+    try:
+        return _cached_cloud_runtime(), None
+    except _CloudRuntimeFailed as exc:
+        return None, str(exc)
+
+
 class _NotCacheable(Exception):
     """st.cache_data 不會快取例外；用它避免把暫時性的失敗結果快取數分鐘。"""
 
@@ -501,23 +521,30 @@ with tab_push:
         st.write("、".join(core.push_message("✅ 股票推播測試成功", cfg)))
 
     st.divider()
-    last = core.load_state().get("last_run") or {}
+    cloud_last, cloud_error = cloud_runtime()
+    last = cloud_last.get("last_run") if cloud_last else None
+    last = last or core.load_state().get("last_run") or {}
+    if cloud_error:
+        st.warning(f"無法讀取雲端的自動推播紀錄：{cloud_error}")
     if last:
+        status = last.get("status", "")
         st.markdown(f"**最近一次自動推播**：{last.get('time', '')}")
         st.write(last.get("summary", ""))
-    else:
-        st.info("尚未有自動推播紀錄。請另外啟動排程程式：`python notify_job.py --loop`")
+        if status and status != "ok":
+            st.error("這次執行沒有完整成功：" + core.RUN_STATUS_LABELS.get(status, status))
+    elif not cloud_error:
+        st.info("尚未有自動推播紀錄。自動推播由 GitHub Actions 每個交易日台灣時間 16:30 執行。")
 
     with st.expander("排程怎麼跑？"):
         st.markdown(
             """
-網頁本身不會在背景自動掃描，自動推播由 `notify_job.py` 負責，和這個網頁共用同一份最愛清單與設定：
+自動推播由 **GitHub Actions** 執行，不需要開電腦，也不是這個網頁在背景跑：
 
-- **常駐模式**：`python notify_job.py --loop`（每輪會重新讀取設定，網頁改完立即生效）
-- **cron 模式**：每次執行只判斷一次目前時段，適合排程（見 README）
-- **立即測試**：`python notify_job.py --force`
-
-平日 09:10–13:30 盤中掃描（同一檔當天只推一次），13:40 之後推一次盤後總結。
+- **時間**：每個交易日台灣時間 16:30，掃描後推播一次盤後總結。選這個時間是因為三大法人日報通常下午三點多才公布，太早跑法人資料會是前一天的。
+- **設定來源**：讀取你在網頁儲存的最愛清單與篩選條件（存在雲端資料分支，在網頁改完隔天就生效）。
+- **失敗會顯示**：資料抓不到、推播沒送出或錯過時段時，上方會出現紅色提示，GitHub 也會把那次執行標成失敗。
+- **推播管道密鑰**：LINE / Telegram / Discord 的金鑰放在 GitHub 的 Actions Secrets，不是這個網頁的 Secrets。
+- 想在本機自己跑，仍可用 `python notify_job.py --loop`。
 """
         )
 

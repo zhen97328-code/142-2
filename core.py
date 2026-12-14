@@ -1,4 +1,5 @@
 """core.py — 台股分析核心（不依賴任何 UI），由 app.py 與 notify_job.py 共用"""
+import dataclasses
 import json
 import logging
 import os
@@ -156,6 +157,18 @@ def merge_remote_config(remote: dict, local: dict) -> dict:
     watchlist += [w for w in local.get("watchlist", []) if w["code"] not in known]
     changed = {k: v for k, v in local.get("settings", {}).items() if DEFAULT_SETTINGS.get(k) != v}
     return {"watchlist": watchlist, "settings": {**remote.get("settings", {}), **changed}}
+
+
+def fetch_cloud_runtime() -> tuple[dict | None, str | None]:
+    """讀取雲端的排程紀錄（GitHub Actions 寫入）。回傳 (紀錄, 錯誤訊息)；未啟用雲端時兩者皆 None。"""
+    cfg = _remote_config()
+    if cfg is None:
+        return None, None
+    try:
+        data, _sha = remote_store.fetch(dataclasses.replace(cfg, path="runtime.json"))
+    except Exception as exc:
+        return None, _safe_error(exc)
+    return data, None
 
 
 def sync_status() -> dict:
@@ -1340,6 +1353,33 @@ def push_signals(cfg: dict, df: pd.DataFrame, dedupe: bool = True,
 # ============================================================
 # 排程判斷（notify_job.py 使用）
 # ============================================================
+RUN_STATUS_LABELS = {
+    "ok": "完成",
+    "scan_failed": "掃描失敗：沒有取得任何可用的股票資料",
+    "scan_degraded": "掃描不完整：超過一半的股票抓取失敗",
+    "no_today_data": "沒有取得今日行情（休市日，或資料來源尚未更新）",
+    "push_failed": "推播失敗：至少一個管道沒有送出",
+    "no_channel": "尚未設定任何推播管道，沒有送出任何訊息",
+}
+
+
+def run_status(scanned: pd.DataFrame, results: list[str], require_today: bool, today: str) -> str:
+    """把一次排程的結果歸類，讓呼叫端能分辨「完成」與各種「看起來完成但其實沒做到」的情況。"""
+    if scanned.empty:
+        return "scan_failed"
+    stats = scanned.attrs.get("scan_stats", {})
+    requested = stats.get("requested", 0)
+    if requested and stats.get("errors", 0) * 2 >= requested:
+        return "scan_degraded"
+    if require_today and not (scanned["date"] == today).any():
+        return "no_today_data"
+    if any("❌" in r for r in results):
+        return "push_failed"
+    if any("尚未設定任何推播管道" in r for r in results):
+        return "no_channel"
+    return "ok"
+
+
 def scheduled_run(cfg: dict, force: bool = False):
     """依目前時間決定要做什麼，回傳 (模式, 摘要文字)
     - 平日 09:10–13:30：盤中掃描（同一天不重複推播同一檔）
@@ -1373,12 +1413,14 @@ def scheduled_run(cfg: dict, force: bool = False):
         if has_today_data:
             update_state(lambda s: s.update(closing_done=today), parts=("runtime",))
 
+    status = run_status(scanned, results, require_today=req_today, today=today)
     condition = describe_scan_filters(cfg)
     summary = (f"{title}：掃描 {len(scanned)} 檔"
                + (f"，篩選（{condition}）後 {len(df)} 檔" if condition else "")
                + f"，達標 {len(sig)} 檔｜" + "、".join(results))
     update_state(
-        lambda s: s.update(last_run={"time": now.strftime("%Y-%m-%d %H:%M"), "summary": summary}),
+        lambda s: s.update(last_run={"time": now.strftime("%Y-%m-%d %H:%M"), "summary": summary,
+                                     "status": status}),
         parts=("runtime",),
     )
     return mode, summary
