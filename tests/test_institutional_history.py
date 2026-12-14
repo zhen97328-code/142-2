@@ -198,6 +198,41 @@ class HistoricalInstitutionalTests(unittest.TestCase):
         self.assertEqual(mocked.call_args.kwargs["timeout"], (8, 25))
         history.clear_history_cache()
 
+    def test_fetch_day_retries_invalid_json_body_then_succeeds(self):
+        day = date(2026, 12, 9)
+        history.clear_history_cache()
+
+        class FakeResponse:
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return {
+                    "stat": "OK",
+                    "date": "20261209",
+                    "fields": [
+                        "證券代號", "外陸資買賣超股數(不含外資自營商)",
+                        "投信買賣超股數", "自營商買賣超股數",
+                        "三大法人買賣超股數",
+                    ],
+                    "data": [["2330", "100", "20", "30", "150"]],
+                }
+
+        invalid_json = history.requests.exceptions.JSONDecodeError(
+            "Expecting value", "", 0
+        )
+        with patch.object(
+            history.requests, "get",
+            side_effect=[invalid_json, FakeResponse()],
+        ) as mocked:
+            with patch.object(history.time, "sleep"):
+                result = history._fetch_day("上市", day)
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["records"]["2330"]["total"], 150)
+        self.assertEqual(mocked.call_count, 2)
+        history.clear_history_cache()
+
     def test_twse_history_reports_non_ok_status_clearly(self):
         payload = {"stat": "查無資料", "total": 0}
         with self.assertRaisesRegex(ValueError, "stat 非 OK"):
