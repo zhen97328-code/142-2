@@ -126,12 +126,22 @@ _REMOTE = {"state": "unknown", "error": "", "last_attempt": 0.0, "last_payload":
 _REMOTE_PRIVATE_KEYS = ("tg_chat",)  # 聊天室 ID 不上傳；請改用 TELEGRAM_CHAT_ID 密鑰
 
 
+def _safe_error(exc: Exception) -> str:
+    """RemoteError 的訊息已確認不含權杖；其他例外只顯示類型，避免把含權杖的內容印出來。"""
+    if isinstance(exc, remote_store.RemoteError):
+        return str(exc)
+    return f"內部錯誤（{type(exc).__name__}），已停用雲端同步，資料仍保存在本機"
+
+
 def _remote_config():
     try:
-        return remote_store.load_config(get_secret)
-    except remote_store.RemoteError as exc:
-        _REMOTE.update(state="error", error=str(exc))
+        cfg = remote_store.load_config(get_secret)
+    except Exception as exc:
+        _REMOTE.update(state="error", error=_safe_error(exc), config_error=True)
         return None
+    if _REMOTE.get("config_error"):  # Secrets 已修好：清掉設定錯誤，重新與雲端確認
+        _REMOTE.update(state="unknown", error="", config_error=False)
+    return cfg
 
 
 def _config_payload(state: dict) -> dict:
@@ -178,9 +188,9 @@ def _restore_from_remote() -> None:
         _REMOTE["last_attempt"] = time.time()
         try:
             data, _sha = remote_store.fetch(cfg)
-        except remote_store.RemoteError as exc:
-            _REMOTE.update(state="error", error=str(exc))
-            logger.warning("雲端設定讀取失敗：%s", exc)
+        except Exception as exc:  # 雲端保存出任何狀況都不能讓網站當掉
+            _REMOTE.update(state="error", error=_safe_error(exc))
+            logger.warning("雲端設定讀取失敗：%s", _safe_error(exc))
             return
         if data is None:
             _REMOTE.update(state="empty", error="")
@@ -212,9 +222,9 @@ def _push_config(state: dict) -> None:
                     _write_json_if_changed(
                         _config_file(), {"watchlist": state["watchlist"], "settings": state["settings"]})
             remote_store.push(cfg, payload)
-        except remote_store.RemoteError as exc:
-            _REMOTE.update(state="error", error=str(exc))
-            logger.warning("雲端設定同步失敗：%s", exc)
+        except Exception as exc:
+            _REMOTE.update(state="error", error=_safe_error(exc))
+            logger.warning("雲端設定同步失敗：%s", _safe_error(exc))
             return
         _REMOTE.update(state="synced", error="", last_payload=payload)
 

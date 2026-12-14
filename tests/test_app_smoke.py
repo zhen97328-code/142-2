@@ -62,6 +62,8 @@ class AppSmokeTests(unittest.TestCase):
     def setUp(self):
         # app.py caches price/news lookups for minutes; clear so each test sees its own fixtures
         st.cache_data.clear()
+        # cloud-sync state is module-global; keep one test's failure from leaking into the next
+        core._REMOTE.update(state="unknown", error="", last_attempt=0.0, last_payload=None, config_error=False)
 
     def run_app(self, codes=("2330",), current=("2330", "股票2330"), before=None,
                 history=None, snapshot=None, extra_patches=(), history_fn=None):
@@ -390,6 +392,34 @@ class AppSmokeTests(unittest.TestCase):
         at = self.run_app(codes=("2330",), current=None)
         self.assertHealthy(at)
         self.assertTrue(any("雲端" in c.value for c in at.sidebar.caption))
+
+    def real_state_patches(self, secrets):
+        """Use the real load_state (which talks to the cloud store) against an empty data dir."""
+        import tempfile
+        real_load_state = core.load_state
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, tmp, True)
+        core._REMOTE.update(state="unknown", error="", last_attempt=0.0, last_payload=None, config_error=False)
+        return [patch.object(core, "load_state", side_effect=real_load_state),
+                patch.object(core, "DATA_DIR", tmp),
+                patch.object(core, "REMOTE_RETRY_SECONDS", 0),
+                patch.object(core, "get_secret", side_effect=lambda n, d="": secrets.get(n, d))]
+
+    def test_broken_cloud_secret_shows_a_warning_instead_of_crashing_the_app(self):
+        secrets = {"STATE_GITHUB_TOKEN": "bad\ntoken", "STATE_GITHUB_REPO": "owner/repo"}
+        at = self.run_app(codes=("2330",), current=None, extra_patches=self.real_state_patches(secrets))
+        self.assertHealthy(at)
+        self.assertEqual(len(at.tabs), 4)
+        self.assertTrue(any("雲端保存失敗" in w.value for w in at.sidebar.warning))
+
+    def test_http_layer_blowing_up_does_not_crash_the_app(self):
+        import remote_store
+        secrets = {"STATE_GITHUB_TOKEN": "ghp_abc", "STATE_GITHUB_REPO": "owner/repo"}
+        at = self.run_app(codes=("2330",), current=None, extra_patches=[
+            *self.real_state_patches(secrets),
+            patch.object(remote_store, "_request", side_effect=ValueError("Invalid header value"))])
+        self.assertHealthy(at)
+        self.assertEqual(len(at.tabs), 4)
 
 if __name__ == "__main__":
     unittest.main()

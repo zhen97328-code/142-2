@@ -39,7 +39,11 @@ def load_config(get_secret) -> RemoteConfig | None:
     if repo.count("/") != 1 or any(c.isspace() for c in repo):
         raise RemoteError("STATE_GITHUB_REPO 格式必須是 owner/name")
     branch = get_secret("STATE_GITHUB_BRANCH") or "app-data"
-    return RemoteConfig(token=token.strip(), repo=repo.strip(), branch=branch.strip())
+    token = token.strip()
+    if not (token.isascii() and token.isprintable() and not any(c.isspace() for c in token)):
+        raise RemoteError("STATE_GITHUB_TOKEN 含有不合法的字元（換行、空白或全形符號），"
+                          "請在 Secrets 重新貼上，整串金鑰要放在同一行的半形雙引號裡")
+    return RemoteConfig(token=token, repo=repo.strip(), branch=branch.strip())
 
 
 def _request(method: str, url: str, token: str, **kwargs):
@@ -60,6 +64,8 @@ def _call(cfg: RemoteConfig, method: str, endpoint: str, ok=(200, 201), allow=()
             resp = _request(method, url, cfg.token, **kwargs)
         except requests.RequestException as exc:
             last = f"連線失敗（{type(exc).__name__}）"
+        except Exception as exc:  # 例如標頭含不合法字元；只回報類型，不帶可能含權杖的訊息
+            raise RemoteError(f"無法送出請求（{type(exc).__name__}），請檢查 STATE_GITHUB_TOKEN 是否貼正確") from exc
         else:
             if resp.status_code in ok or resp.status_code in allow:
                 return resp

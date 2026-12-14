@@ -240,6 +240,55 @@ class SafetyTests(RemoteStateCase):
         self.assertEqual({w["code"] for w in self.fake.stored()["watchlist"]}, {"2301", "2330", "2317"})
 
 
+class CrashProofTests(RemoteStateCase):
+    """A broken cloud setup must show a warning, never take the website down."""
+
+    def test_token_with_newline_or_fullwidth_characters_is_rejected_before_any_request(self):
+        for bad in ("github_pat_abc\ndef", "github_pat_ａｂｃ", "github pat abc", "github_pat_\u201cabc"):
+            self.secrets["STATE_GITHUB_TOKEN"] = bad
+            self.reset_memory()
+            core.add_favorite("2330", "台積電")          # must not raise
+            status = core.sync_status()
+            self.assertEqual(status["state"], "error", bad)
+            self.assertIn("不合法的字元", status["error"])
+            self.assertNotIn("ａｂｃ", json.dumps(status, ensure_ascii=False))
+        self.assertEqual(self.fake.calls, [], "no request may be made with a malformed token")
+        self.assertEqual(core.load_state()["watchlist"][0]["code"], "2330")
+
+    def test_unexpected_exception_from_the_http_layer_is_contained(self):
+        def explode(method, url, token, **kw):
+            raise ValueError(f"Invalid header value b'Bearer {token}'")
+        with patch.object(remote_store, "_request", explode):
+            core.add_favorite("2330", "台積電")
+            core.load_state()
+        status = core.sync_status()
+        self.assertEqual(status["state"], "error")
+        self.assertNotIn("ghp_SECRET_TOKEN_VALUE", json.dumps(status, ensure_ascii=False))
+        self.assertEqual(core.load_state()["watchlist"][0]["code"], "2330")
+
+    def test_unexpected_exception_inside_sync_logic_is_contained(self):
+        with patch.object(remote_store, "fetch", side_effect=RuntimeError("secret ghp_SECRET_TOKEN_VALUE")):
+            core.add_favorite("2330", "台積電")
+        status = core.sync_status()
+        self.assertEqual(status["state"], "error")
+        self.assertNotIn("ghp_SECRET_TOKEN_VALUE", json.dumps(status, ensure_ascii=False))
+
+    def test_fixing_the_secret_clears_the_configuration_error(self):
+        self.secrets["STATE_GITHUB_TOKEN"] = "bad token"
+        core.add_favorite("2330", "台積電")
+        self.assertEqual(core.sync_status()["state"], "error")
+        self.secrets["STATE_GITHUB_TOKEN"] = "ghp_SECRET_TOKEN_VALUE"
+        core.add_favorite("2317", "鴻海")
+        self.assertEqual(core.sync_status()["state"], "synced")
+        self.assertEqual({w["code"] for w in self.fake.stored()["watchlist"]}, {"2330", "2317"})
+
+    def test_surrounding_whitespace_in_the_secret_is_tolerated(self):
+        self.secrets["STATE_GITHUB_TOKEN"] = "  ghp_SECRET_TOKEN_VALUE \n"
+        core.add_favorite("2330", "台積電")
+        self.assertEqual(core.sync_status()["state"], "synced")
+        self.assertEqual(self.fake.tokens_seen, {"ghp_SECRET_TOKEN_VALUE"})
+
+
 class ProtocolTests(RemoteStateCase):
     def test_version_conflict_is_retried(self):
         core.add_favorite("2330", "台積電")
