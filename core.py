@@ -1,10 +1,12 @@
 """core.py — 台股分析核心（不依賴任何 UI），由 app.py 與 notify_job.py 共用"""
+import dataclasses
 import json
 import logging
 import os
 import re
 import tempfile
 import threading
+import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
@@ -15,6 +17,11 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import requests
 import yfinance as yf
+
+import institutional
+import remote_store
+import risk
+from market_calendar import get_known_market_closures, parse_twse_holiday_rows
 
 logger = logging.getLogger("stockapp")
 
@@ -31,7 +38,23 @@ DEFAULT_SETTINGS = {
     "top_n": 50,
     "min_score": 4,
     "multiplier": 2.0,
+    # 掃描結果篩選（客觀事實條件；0 代表不限制）
+    "market": "全部",
+    "min_price": 0.0,
+    "max_price": 0.0,
+    "min_avg_lots": 0,
+    # 風險管理（部位大小試算；不影響分數與推播）
+    "capital": 1_000_000,
+    "risk_pct": 1.0,        # 每筆最多虧本金的百分比
+    "max_weight_pct": 20.0,  # 單檔最多佔本金的百分比
+    "atr_multiple": 2.0,
 }
+MARKET_OPTIONS = ["全部", "上市", "上櫃"]
+VALIDATION_STATUS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "validation_status.json")
+VALIDATION_SERIES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "validation_series.json")
+VALIDATION_REPORT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "validation_report.md")
+RISK_VALIDATION_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "risk_validation.json")
+VALIDATION_REPORT_2Y_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "validation_report_2y.md")
 
 # 常見股票備援對照表（API 無法連線時使用）
 FALLBACK_NAME_TO_CODE = {
@@ -102,6 +125,133 @@ def _write_json_if_changed(path: str, obj: dict) -> None:
     os.replace(tmp, path)  # 原子寫入
 
 
+# ------------------------------------------------------------
+# 雲端自動保存（最愛 + 設定）
+# Streamlit Cloud 重啟後本機 data/ 會消失；有設定 STATE_GITHUB_TOKEN / STATE_GITHUB_REPO
+# 時，config.json 同步到 GitHub 的資料分支。沒設定就只存本機，並在介面上明講。
+# ------------------------------------------------------------
+REMOTE_RETRY_SECONDS = 60
+_REMOTE_LOCK = threading.RLock()
+# state: off（未設定）/ unknown（尚未與雲端確認）/ synced / empty（雲端確認為空）/ error
+_REMOTE = {"state": "unknown", "error": "", "last_attempt": 0.0, "last_payload": None}
+_REMOTE_PRIVATE_KEYS = ("tg_chat",)  # 聊天室 ID 不上傳；請改用 TELEGRAM_CHAT_ID 密鑰
+
+
+def _safe_error(exc: Exception) -> str:
+    """RemoteError 的訊息已確認不含權杖；其他例外只顯示類型，避免把含權杖的內容印出來。"""
+    if isinstance(exc, remote_store.RemoteError):
+        return str(exc)
+    return f"內部錯誤（{type(exc).__name__}），已停用雲端同步，資料仍保存在本機"
+
+
+def _remote_config():
+    try:
+        cfg = remote_store.load_config(get_secret)
+    except Exception as exc:
+        _REMOTE.update(state="error", error=_safe_error(exc), config_error=True)
+        return None
+    if _REMOTE.get("config_error"):  # Secrets 已修好：清掉設定錯誤，重新與雲端確認
+        _REMOTE.update(state="unknown", error="", config_error=False)
+    return cfg
+
+
+def _config_payload(state: dict) -> dict:
+    settings = {k: v for k, v in state["settings"].items() if k not in _REMOTE_PRIVATE_KEYS}
+    return {"watchlist": state["watchlist"], "settings": settings}
+
+
+def merge_remote_config(remote: dict, local: dict) -> dict:
+    """雲端與本機都有資料時的合併：最愛取聯集，設定以雲端為底、套用本機「與預設不同」的項目。"""
+    watchlist = list(remote.get("watchlist", []))
+    known = {w["code"] for w in watchlist}
+    watchlist += [w for w in local.get("watchlist", []) if w["code"] not in known]
+    changed = {k: v for k, v in local.get("settings", {}).items() if DEFAULT_SETTINGS.get(k) != v}
+    return {"watchlist": watchlist, "settings": {**remote.get("settings", {}), **changed}}
+
+
+def fetch_cloud_runtime() -> tuple[dict | None, str | None]:
+    """讀取雲端的排程紀錄（GitHub Actions 寫入）。回傳 (紀錄, 錯誤訊息)；未啟用雲端時兩者皆 None。"""
+    cfg = _remote_config()
+    if cfg is None:
+        return None, None
+    try:
+        data, _sha = remote_store.fetch(dataclasses.replace(cfg, path="runtime.json"))
+    except Exception as exc:
+        return None, _safe_error(exc)
+    return data, None
+
+
+def sync_status() -> dict:
+    """給介面顯示：enabled / state / error / message。"""
+    with _REMOTE_LOCK:
+        cfg = _remote_config()
+        if cfg is None and _REMOTE["state"] != "error":
+            return {"enabled": False, "state": "off", "error": "",
+                    "message": "未設定雲端保存：Streamlit 重啟後，最愛與設定可能遺失。"
+                               "（需在 Secrets 設定 STATE_GITHUB_TOKEN 與 STATE_GITHUB_REPO）"}
+        state = _REMOTE["state"]
+        if state == "error":
+            return {"enabled": cfg is not None, "state": "error", "error": _REMOTE["error"],
+                    "message": f"雲端保存失敗：{_REMOTE['error']}。資料目前只存在本機，重啟前可能遺失。"}
+        if state == "unknown":
+            return {"enabled": True, "state": "unknown", "error": "",
+                    "message": "雲端保存已啟用，尚未與雲端確認（第一次儲存時會同步）。"}
+        return {"enabled": True, "state": state, "error": "",
+                "message": "最愛與設定已自動保存到 GitHub。"}
+
+
+def _restore_from_remote() -> None:
+    """本機沒有設定檔（例如剛重啟）時，從雲端讀回；失敗只記錄狀態、稍後重試，不會覆蓋雲端。"""
+    with _REMOTE_LOCK:
+        cfg = _remote_config()
+        if cfg is None or _REMOTE["state"] in ("synced", "empty"):
+            return
+        if time.time() - _REMOTE["last_attempt"] < REMOTE_RETRY_SECONDS:
+            return
+        _REMOTE["last_attempt"] = time.time()
+        try:
+            data, _sha = remote_store.fetch(cfg)
+        except Exception as exc:  # 雲端保存出任何狀況都不能讓網站當掉
+            _REMOTE.update(state="error", error=_safe_error(exc))
+            logger.warning("雲端設定讀取失敗：%s", _safe_error(exc))
+            return
+        if data is None:
+            _REMOTE.update(state="empty", error="")
+            return
+        os.makedirs(DATA_DIR, exist_ok=True)
+        _write_json_if_changed(_config_file(), data)
+        _REMOTE.update(state="synced", error="", last_payload=data)
+        logger.info("已從雲端還原 %s 檔最愛", len(data.get("watchlist", [])))
+
+
+def _push_config(state: dict) -> None:
+    """本機寫入成功後同步到雲端。任何失敗都記錄為 error 狀態（介面會顯示），本機資料不受影響。"""
+    with _REMOTE_LOCK:
+        cfg = _remote_config()
+        if cfg is None:
+            return
+        payload = _config_payload(state)
+        if _REMOTE["state"] == "synced" and _REMOTE["last_payload"] == payload:
+            return
+        try:
+            if _REMOTE["state"] not in ("synced", "empty"):
+                # 還沒確認過雲端內容：先讀，雲端已有不同資料就合併，避免用空白/部分資料覆蓋
+                remote, _sha = remote_store.fetch(cfg)
+                if remote is not None and remote != payload:
+                    payload = merge_remote_config(remote, payload)
+                    state["watchlist"] = payload["watchlist"]
+                    state["settings"].update(payload["settings"])
+                    os.makedirs(DATA_DIR, exist_ok=True)
+                    _write_json_if_changed(
+                        _config_file(), {"watchlist": state["watchlist"], "settings": state["settings"]})
+            remote_store.push(cfg, payload)
+        except Exception as exc:
+            _REMOTE.update(state="error", error=_safe_error(exc))
+            logger.warning("雲端設定同步失敗：%s", _safe_error(exc))
+            return
+        _REMOTE.update(state="synced", error="", last_payload=payload)
+
+
 def load_state() -> dict:
     state = {
         "watchlist": [],  # [{"code": "2330", "name": "台積電"}]
@@ -111,6 +261,9 @@ def load_state() -> dict:
         "last_run": {},  # 最近一次自動推播的結果
     }
     config = _read_json(_config_file())
+    if config is None:
+        _restore_from_remote()
+        config = _read_json(_config_file())
     runtime = _read_json(_runtime_file())
     if config is None and runtime is None:
         config = runtime = _read_json(_legacy_file())
@@ -138,6 +291,8 @@ def save_state(state: dict, parts=("config", "runtime")) -> None:
                 _runtime_file(),
                 {k: state[k] for k in ("pushed", "closing_done", "last_run")},
             )
+    if "config" in parts:
+        _push_config(state)
 
 
 def update_state(fn, parts=("config", "runtime")) -> dict:
@@ -303,12 +458,21 @@ def fetch_tw_stock_df(stock_code: str, start_date: str):
     candidates = (
         [clean] if clean.endswith((".TW", ".TWO")) else [f"{clean}.TW", f"{clean}.TWO"]
     )
-    for symbol in candidates:
+    for position, symbol in enumerate(candidates):
+        # 上櫃股票先試 .TW 一定會 404；這是預期的探測，不要讓 yfinance 的 ERROR 洗版。
+        # 只在「後面還有備選代號」時降低噪音；最後一個代號失敗仍照常顯示。
+        probing = position < len(candidates) - 1
+        yf_logger = logging.getLogger("yfinance")
+        previous_level = yf_logger.level
+        if probing:
+            yf_logger.setLevel(logging.CRITICAL)
         try:
             df = yf.Ticker(symbol).history(start=start_date, end=end_date)
         except Exception as e:
             logger.warning("%s 取得失敗：%s", symbol, e)
             continue
+        finally:
+            yf_logger.setLevel(previous_level)
         if not df.empty:
             if isinstance(df.columns, pd.MultiIndex):
                 df.columns = df.columns.get_level_values(0)
@@ -316,25 +480,42 @@ def fetch_tw_stock_df(stock_code: str, start_date: str):
     return pd.DataFrame(), None
 
 
-def compute_technical_analysis(df: pd.DataFrame, vol_multiplier: float = 2.0, recent_days: int = 30) -> dict:
-    data = df.copy()
-    data["MA5"] = data["Close"].rolling(window=5).mean()
+def compute_technical_analysis(df: pd.DataFrame, vol_multiplier: float = 2.0, recent_days: int = 30,
+                               as_of=None) -> dict:
+    """as_of：「近 N 日」視窗的基準日；預設為現在（即時用），回測請傳入訊號日避免用到未來。"""
+    required = {"Open", "High", "Low", "Close", "Volume"}
+    missing = required.difference(df.columns)
+    if missing:
+        raise ValueError(f"股價資料缺少必要欄位：{', '.join(sorted(missing))}")
+    data = df.copy().sort_index()
+    data = data.dropna(subset=["Open", "High", "Low", "Close", "Volume"])
+    if len(data) < 20:
+        raise ValueError(f"有效交易日資料不足：目前 {len(data)} 筆，至少需要 20 筆")
+    if (data[["Open", "High", "Low", "Close", "Volume"]] < 0).any().any():
+        raise ValueError("股價或成交量出現負值，資料品質檢查未通過")
+    data["MA5"] = data["Close"].rolling(window=5, min_periods=5).mean()
     data["MA20"] = data["Close"].rolling(window=20).mean()
     data["Vol_MA20"] = data["Volume"].rolling(window=20).mean()
-    data["Large_Buy"] = (data["Volume"] > data["Vol_MA20"] * vol_multiplier) & (
+    # 放量收紅只代表價格與成交量型態，不代表法人或主力買超。
+    data["Volume_Surge_Up"] = (data["Volume"] > data["Vol_MA20"] * vol_multiplier) & (
         data["Close"] > data["Open"]
     )
 
-    cutoff = pd.Timestamp(datetime.now(TZ).replace(tzinfo=None) - timedelta(days=recent_days))
+    reference = pd.Timestamp(as_of) if as_of is not None else pd.Timestamp(datetime.now(TZ).replace(tzinfo=None))
+    if reference.tzinfo is not None:
+        reference = reference.tz_localize(None)
+    cutoff = reference - timedelta(days=recent_days)
     if data.index.tz is not None:
         cutoff = cutoff.tz_localize(data.index.tz)
-    recent_large_buy = data[data["Large_Buy"] & (data.index >= cutoff)]
+    recent_volume_surge = data[data["Volume_Surge_Up"] & (data.index >= cutoff)]
 
     latest = data.iloc[-1]
     close = float(latest["Close"])
     opn = float(latest["Open"])
-    ma5 = float(latest["MA5"]) if pd.notna(latest["MA5"]) else close
-    ma20 = float(latest["MA20"]) if pd.notna(latest["MA20"]) else close
+    if pd.isna(latest["MA5"]) or pd.isna(latest["MA20"]):
+        raise ValueError("均線資料不足，無法進行可靠的技術分析")
+    ma5 = float(latest["MA5"])
+    ma20 = float(latest["MA20"])
     vol = float(latest["Volume"])
     vol_ma20 = (
         float(latest["Vol_MA20"])
@@ -342,7 +523,7 @@ def compute_technical_analysis(df: pd.DataFrame, vol_multiplier: float = 2.0, re
         else 0.0
     )
     vol_ratio = vol / vol_ma20 if vol_ma20 > 0 else 0.0
-    is_large_buy = bool(vol_ma20 > 0 and vol > vol_ma20 * vol_multiplier and close > opn)
+    is_volume_surge_up = bool(vol_ma20 > 0 and vol > vol_ma20 * vol_multiplier and close > opn)
 
     if len(data) >= 11:
         prev_10_high = float(data["High"].iloc[-11:-1].max())
@@ -358,18 +539,20 @@ def compute_technical_analysis(df: pd.DataFrame, vol_multiplier: float = 2.0, re
         advice.append("⚠️ 技術面偏弱：股價跌破 20 日均線，短線需注意回檔風險或尋求底部支撐。")
     else:
         advice.append("⚖️ 技術面盤整：目前多空膠著，建議觀望或等待明確突破訊號。")
-    if is_large_buy:
-        advice.append("🔥 盤勢亮點：今日成交量大增且帶紅K，主力資金積極進駐！")
+    if is_volume_surge_up:
+        advice.append("📊 量價訊號：今日成交量高於近期均量且收紅；此訊號不代表法人或主力買超。")
 
     return {
         "df": data,
-        "recent_large_buy": recent_large_buy,
+        "recent_large_buy": recent_volume_surge,  # 舊欄位名稱保留，供既有介面相容
+        "recent_volume_surge": recent_volume_surge,
         "latest_date": data.index[-1].strftime("%Y-%m-%d"),
         "latest_close": close,
         "latest_vol": vol,
         "latest_vol_ma20": vol_ma20,
         "today_vol_ratio": vol_ratio,
-        "is_today_large_buy": is_large_buy,
+        "is_today_large_buy": is_volume_surge_up,  # 舊欄位名稱保留，語意已修正
+        "is_volume_surge_up": is_volume_surge_up,
         "short_trend": "偏多" if close > ma5 else "偏空",
         "mid_trend": "多頭排列" if ma5 > ma20 else "空頭排列/盤整",
         "prev_10_high": round(prev_10_high, 2),
@@ -583,31 +766,81 @@ def fetch_and_summarize_news(
 # ============================================================
 # 潛力股評分與掃描
 # ============================================================
-def get_top_turnover(n: int) -> list[tuple[str, str]]:
-    """上市個股成交值前 N 名（排除 ETF）；失敗時改用內建熱門股"""
+def _parse_turnover_amount(value) -> float:
+    """將交易所回傳的成交金額安全轉成數值。"""
     try:
-        resp = requests.get(
-            "https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL",
-            headers=HEADERS, timeout=8,
-        )
-        resp.raise_for_status()
-        rows = []
-        for r in resp.json():
-            code = str(r.get("Code", "")).strip()
-            name = str(r.get("Name", "")).strip()
-            if not (len(code) == 4 and code.isdigit()) or code.startswith("00"):
-                continue
-            try:
-                value = float(str(r.get("TradeValue", "0")).replace(",", ""))
-            except ValueError:
-                value = 0.0
-            rows.append((value, code, name))
-        rows.sort(reverse=True)
-        return [(c, nm) for _, c, nm in rows[:n]]
-    except Exception as e:
-        logger.warning("取得成交值排行失敗，改用內建熱門股：%s", e)
-        return [(c, nm) for nm, c in FALLBACK_NAME_TO_CODE.items() if not c.startswith("00")]
+        text = str(value).strip().replace(",", "")
+        if not text or text in {"-", "--", "None"}:
+            return 0.0
+        return float(text)
+    except (TypeError, ValueError):
+        return 0.0
 
+
+def _parse_market_turnover_rows(payload, market: str) -> list[tuple[str, str, float]]:
+    """依市場官方欄位解析成交值；欄位不符或無有效個股時視為來源驗證失敗。"""
+    if not isinstance(payload, list) or not payload:
+        raise ValueError(f"{market} API 回傳空資料或非清單格式")
+
+    parsed = []
+    for row in payload:
+        if not isinstance(row, dict):
+            continue
+        if market == "TWSE":
+            code = str(row.get("Code", "")).strip()
+            name = str(row.get("Name", "")).strip()
+            amount = _parse_turnover_amount(row.get("TradeValue"))
+        elif market == "TPEx":
+            code = str(row.get("SecuritiesCompanyCode", "")).strip()
+            name = str(row.get("CompanyName", "")).strip()
+            amount = _parse_turnover_amount(row.get("TransactionAmount"))
+        else:
+            raise ValueError(f"不支援的市場來源：{market}")
+
+        # 只納入一般股票代號；排除 00 開頭 ETF，避免把 ETF 混入個股排名。
+        if not (code.isdigit() and 4 <= len(code) <= 6):
+            continue
+        if code.startswith("00") or not name or amount <= 0:
+            continue
+        parsed.append((code, name, amount))
+
+    if not parsed:
+        raise ValueError(
+            f"{market} API 雖有回傳資料，但找不到符合預期欄位的有效個股成交值"
+        )
+    return parsed
+
+
+def get_top_turnover(n: int) -> list[tuple[str, str]]:
+    """合併上市與上櫃個股成交值排名；任一市場未通過欄位驗證即停止。"""
+    sources = (
+        ("TWSE", "https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL"),
+        ("TPEx", "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_quotes"),
+    )
+    merged: dict[str, tuple[float, str]] = {}
+
+    for market, url in sources:
+        try:
+            resp = requests.get(url, headers=HEADERS, timeout=15)
+            resp.raise_for_status()
+            parsed_rows = _parse_market_turnover_rows(resp.json(), market)
+            for code, name, amount in parsed_rows:
+                previous = merged.get(code)
+                if previous is None or amount > previous[0]:
+                    merged[code] = (amount, name)
+        except Exception as exc:
+            logger.error(
+                "取得%s成交值資料或欄位驗證失敗；本次不提供不完整的全市場排名：%s",
+                market,
+                exc,
+            )
+            return []
+
+    ranked = sorted(
+        ((amount, code, name) for code, (amount, name) in merged.items()),
+        reverse=True,
+    )
+    return [(code, name) for amount, code, name in ranked[: max(0, int(n))]]
 
 def get_candidate_pool(mode: str, top_n: int) -> list[tuple[str, str]]:
     fav = [(w["code"], w["name"]) for w in load_state()["watchlist"]]
@@ -622,6 +855,200 @@ def get_candidate_pool(mode: str, top_n: int) -> list[tuple[str, str]]:
     return list(merged.items())
 
 
+# TWSE 官方休市行事曆快取；只快取成功且格式完整的年度資料
+_TWSE_HOLIDAY_CACHE: dict[int, set] = {}
+
+
+def _fetch_twse_holidays(year: int):
+    """讀取證交所年度休市資料；年份未被官方資料涵蓋時回傳 None。"""
+    if year in _TWSE_HOLIDAY_CACHE:
+        return _TWSE_HOLIDAY_CACHE[year]
+    try:
+        response = requests.get(
+            "https://openapi.twse.com.tw/v1/holidaySchedule/holidaySchedule",
+            headers=HEADERS,
+            timeout=8,
+        )
+        response.raise_for_status()
+        result = parse_twse_holiday_rows(response.json(), year)
+        if result is None:
+            return None
+        _TWSE_HOLIDAY_CACHE[year] = result
+        return result
+    except Exception as exc:
+        logger.warning("取得證交所休市行事曆失敗（%s）：%s", year, exc)
+        return None
+
+
+def validate_price_history(
+    df: pd.DataFrame, max_age_days: int = 14, as_of=None,
+    max_stale_trading_days: int = 7,
+) -> dict:
+    """檢查日線 OHLCV 與交易日新鮮度；週末/已知休市日不計入交易日延遲。"""
+    required = {"Open", "High", "Low", "Close", "Volume"}
+    missing_columns = sorted(required.difference(df.columns))
+    if missing_columns:
+        raise ValueError(f"資料品質不合格：缺少欄位 {', '.join(missing_columns)}")
+    if df.empty:
+        raise ValueError("資料品質不合格：沒有任何價格資料")
+
+    if not isinstance(df.index, pd.DatetimeIndex):
+        raise ValueError("資料品質不合格：日期索引不是 DatetimeIndex")
+    data = df.copy().sort_index()
+    if data.index.has_duplicates:
+        raise ValueError("資料品質不合格：交易日期重複")
+
+    numeric = data[["Open", "High", "Low", "Close", "Volume"]].apply(
+        pd.to_numeric, errors="coerce"
+    )
+    missing_rows = int(numeric.isna().any(axis=1).sum())
+    clean = numeric.dropna()
+    if clean.empty:
+        raise ValueError("資料品質不合格：沒有完整 OHLCV 紀錄")
+    if (clean[["Open", "High", "Low", "Close"]] <= 0).any().any():
+        raise ValueError("資料品質不合格：價格必須大於零")
+    if (clean["Volume"] < 0).any():
+        raise ValueError("資料品質不合格：成交量不可為負數")
+    invalid_ohlc = (
+        (clean["High"] < clean[["Open", "Close", "Low"]].max(axis=1))
+        | (clean["Low"] > clean[["Open", "Close"]].min(axis=1))
+    )
+    if invalid_ohlc.any():
+        raise ValueError(f"資料品質不合格：發現 {int(invalid_ohlc.sum())} 筆 OHLC 價格關係異常")
+
+    latest_date = pd.Timestamp(clean.index[-1]).date()
+    reference_date = pd.Timestamp(as_of).date() if as_of is not None else datetime.now(TZ).date()
+    age_days = (reference_date - latest_date).days
+    if age_days < 0:
+        raise ValueError("資料品質不合格：最新交易日期晚於檢查日期")
+
+    warnings = []
+    years = set(range(latest_date.year, reference_date.year + 1))
+    holiday_sets = ({year: _fetch_twse_holidays(year) for year in years} if age_days else {})
+    known_closures = set().union(*(get_known_market_closures(year) for year in years)) if years else set()
+    calendar_verified = age_days == 0 or all(value is not None for value in holiday_sets.values())
+
+    if calendar_verified:
+        holidays = (set().union(*holiday_sets.values()) if holiday_sets else set()) | known_closures
+        trading_days_elapsed = sum(
+            1 for offset in range(1, age_days + 1)
+            if (latest_date + timedelta(days=offset)).weekday() < 5
+            and (latest_date + timedelta(days=offset)) not in holidays
+        )
+        if trading_days_elapsed > max_stale_trading_days:
+            raise ValueError(
+                f"資料已過期：最新資料 {latest_date.isoformat()}，"
+                f"之後已經過 {trading_days_elapsed} 個台股交易日"
+            )
+        calendar_status = "證交所行事曆"
+    else:
+        # 官方行事曆未能覆蓋日期時，不猜測國定假日；改用保守日曆天門檻。
+        if age_days > max_age_days:
+            raise ValueError(
+                f"資料已過期：最新資料 {latest_date.isoformat()}，距檢查日 {age_days} 天"
+            )
+        trading_days_elapsed = sum(
+            1 for offset in range(1, age_days + 1)
+            if (latest_date + timedelta(days=offset)).weekday() < 5
+            and (latest_date + timedelta(days=offset)) not in known_closures
+        )
+        calendar_status = "週末規則（官方行事曆未確認）"
+        warnings.append("未能取得涵蓋資料日期的證交所行事曆；新鮮度採保守日曆天門檻")
+
+    if missing_rows:
+        warnings.append(f"{missing_rows} 筆紀錄含缺漏欄位")
+    zero_volume_rows = int((clean["Volume"] == 0).sum())
+    if zero_volume_rows:
+        warnings.append(f"{zero_volume_rows} 筆紀錄成交量為零")
+    return {
+        "status": "注意" if warnings else "合格",
+        "latest_date": latest_date.isoformat(),
+        "age_days": age_days,
+        "age_trading_days": trading_days_elapsed,
+        "calendar_status": calendar_status,
+        "warnings": warnings,
+        "valid_rows": int(len(clean)),
+        "missing_rows": missing_rows,
+        "zero_volume_rows": zero_volume_rows,
+    }
+
+
+TECH_COMPONENT_LABELS = {
+    "trend_alignment": "多頭排列(收盤>20MA 且 5MA>20MA)",
+    "today_volume_signal": "今日放量收紅/量增收紅",
+    "recent_surge": "近一月放量收紅次數",
+    "near_10d_high": "逼近/突破10日高",
+    "overextension": "乖離20MA過大(扣分)",
+}
+
+
+TECH_COMPONENT_SHORT = {
+    "trend_alignment": "多頭排列",
+    "today_volume_signal": "今日放量/量增收紅",
+    "recent_surge": "近一月放量",
+    "near_10d_high": "逼近10日高",
+    "overextension": "乖離過大",
+}
+
+
+def format_score_breakdown(parts: list[tuple[str, int]], total: int) -> str:
+    """把每個得分/扣分項目與分數列出來，最後附上合計，例如「多頭排列 +2、乖離過大 -1 → 合計 1」。
+
+    parts：[(項目名稱, 分數)]；分數為 0 的項目不列。合計必須等於各項相加（呼叫端負責，測試會檢查）。
+    """
+    shown = [f"{name} {points:+d}" for name, points in parts if points]
+    return ("、".join(shown) if shown else "無得分項目") + f" → 合計 {total}"
+
+
+def technical_signal_components(a: dict) -> list[tuple[str, int, str]]:
+    """技術面分數的組成項目 [(key, 分數, 理由)]；只列出實際得分/扣分的項目（純函式）。
+
+    總分 = 各項相加（見 technical_signal_score）。拆開提供是為了讓歷史驗證能檢查
+    「每一項各自有沒有用」，而不是只看加總後的黑箱分數。
+    """
+    latest = a["df"].iloc[-1]
+    close = a["latest_close"]
+    ma5, ma20 = float(latest["MA5"]), float(latest["MA20"])
+    parts = []
+    if close > ma20 and ma5 > ma20:
+        parts.append(("trend_alignment", 2, "多頭排列"))
+    if a["is_today_large_buy"]:
+        parts.append(("today_volume_signal", 3,
+                      f"放量收紅訊號({a['today_vol_ratio']:.1f}倍；非法人買超資料)"))
+    elif a["today_vol_ratio"] > 1.2 and close > float(latest["Open"]):
+        parts.append(("today_volume_signal", 1, f"量增收紅({a['today_vol_ratio']:.1f}倍)"))
+    n_recent = len(a["recent_large_buy"])
+    if n_recent:
+        parts.append(("recent_surge", min(n_recent, 2), f"近一月放量收紅{n_recent}次"))
+    if close >= a["prev_10_high"] * 0.98:
+        parts.append(("near_10d_high", 1, "逼近/突破10日高"))
+    gap = (close / ma20 - 1) * 100
+    if gap > 12:
+        parts.append(("overextension", -1, f"乖離20MA過大({gap:.0f}%)"))
+    return parts
+
+
+def technical_signal_score(a: dict) -> tuple[int, list[str]]:
+    """技術面分數（純函式）。即時掃描與回測共用同一份，避免兩邊邏輯悄悄分歧。
+
+    a：compute_technical_analysis 的輸出。
+    """
+    parts = technical_signal_components(a)
+    return sum(points for _, points, _ in parts), [reason for _, _, reason in parts]
+
+
+def institutional_signal_score(total_net: int, vol_ma20: float) -> tuple[int, str | None]:
+    """單日三大法人合計買賣超相對 20 日均量的分數（純函式；呼叫前須確認日期已對齊）。"""
+    ratio = total_net / vol_ma20 if vol_ma20 > 0 else 0.0
+    if ratio >= 0.05:
+        return 2, f"三大法人合計買超（{total_net:,} 股，約均量 {ratio:.1%}）"
+    if ratio > 0:
+        return 1, f"三大法人小幅買超（{total_net:,} 股）"
+    if ratio < -0.05:
+        return -1, f"三大法人合計賣超（{total_net:,} 股）"
+    return 0, None
+
+
 def score_stock(code: str, name: str, multiplier: float):
     """技術面打分；資料不足或流動性太低回傳 None"""
     start = (datetime.now(TZ) - timedelta(days=150)).strftime("%Y-%m-%d")
@@ -629,62 +1056,234 @@ def score_stock(code: str, name: str, multiplier: float):
     if df.empty or len(df) < 25:
         return None
 
+    quality = validate_price_history(df)
     a = compute_technical_analysis(df, vol_multiplier=multiplier)
+    inst = institutional.fetch_institutional_snapshot(code)
     d = a["df"]
-    latest = d.iloc[-1]
     if a["latest_vol_ma20"] < MIN_AVG_VOLUME:
         return None
 
     close = a["latest_close"]
-    ma5, ma20 = float(latest["MA5"]), float(latest["MA20"])
     chg = (close / float(d["Close"].iloc[-2]) - 1) * 100
 
-    score, reasons = 0, []
-    if close > ma20 and ma5 > ma20:
-        score += 2
-        reasons.append("多頭排列")
-    if a["is_today_large_buy"]:
-        score += 3
-        reasons.append(f"今日爆量收紅({a['today_vol_ratio']:.1f}倍)")
-    elif a["today_vol_ratio"] > 1.2 and close > float(latest["Open"]):
-        score += 1
-        reasons.append(f"量增收紅({a['today_vol_ratio']:.1f}倍)")
-    n_recent = len(a["recent_large_buy"])
-    if n_recent:
-        score += min(n_recent, 2)
-        reasons.append(f"近一月大買量{n_recent}次")
-    if close >= a["prev_10_high"] * 0.98:
-        score += 1
-        reasons.append("逼近/突破10日高")
-    gap = (close / ma20 - 1) * 100
-    if gap > 12:
-        score -= 1
-        reasons.append(f"乖離20MA過大({gap:.0f}%)")
+    score, reasons = technical_signal_score(a)
+    breakdown = [(TECH_COMPONENT_SHORT[key], points) for key, points, _ in technical_signal_components(a)]
+    rm = risk.risk_metrics(df)
+
+    institutional_score = 0
+    institutional_status = inst.get("status", "資料不足")
+    if institutional_status == "合格" and inst.get("date") != a["latest_date"]:
+        # 法人日報盤後才公布；盤中或資料來源落後時，取得的是較早交易日的買賣超。
+        # 不同日期的籌碼與價格不可混為同一筆訊號，因此不計分並明確標示。
+        reasons.append(
+            f"法人資料日期 {inst.get('date')} 與價格資料日期 {a['latest_date']} 不一致，未納入評分"
+        )
+        institutional_status = "日期不符"
+    elif institutional_status == "合格":
+        institutional_score, inst_reason = institutional_signal_score(
+            inst["total_net"], a["latest_vol_ma20"]
+        )
+        if inst_reason:
+            reasons.append(inst_reason)
+        score += institutional_score
+        breakdown.append(("當日法人", institutional_score))
+    else:
+        reasons.append("法人籌碼資料不足，未納入評分")
 
     return {
         "code": code, "name": name, "date": a["latest_date"],
         "close": round(close, 2), "chg": round(chg, 2), "score": score,
         "vol_ratio": round(a["today_vol_ratio"], 2),
+        "institutional_status": institutional_status,
+        "institutional_date": inst.get("date", ""),
+        "institutional_market": inst.get("market", ""),
+        "institutional_source": inst.get("source", ""),
+        "foreign_net": inst.get("foreign_net"),
+        "trust_net": inst.get("trust_net"),
+        "dealer_net": inst.get("dealer_net"),
+        "institutional_total_net": inst.get("total_net"),
+        "institutional_score": institutional_score,
+        "data_source": _symbol,
+        "market": symbol_market(_symbol),
+        "avg_volume": round(a["latest_vol_ma20"]),
+        "data_status": "最新交易日" if a["latest_date"] == datetime.now(TZ).strftime("%Y-%m-%d") else "非當日資料",
+        "data_quality": quality["status"],
+        "data_age_days": quality["age_days"],
+        "data_age_trading_days": quality["age_trading_days"],
+        "data_calendar_status": quality["calendar_status"],
+        "data_warnings": "；".join(quality["warnings"]) if quality["warnings"] else "",
         "reasons": "、".join(reasons) if reasons else "無明顯訊號",
+        "score_breakdown": format_score_breakdown(breakdown, score),
         "breakout": a["breakout_price"], "stop": a["stop_breakout"],
+        # 風險指標（資料不足時為 None，不補 0）
+        "vol20": None if rm["vol20"] is None else round(rm["vol20"] * 100, 2),
+        "risk_level": risk.risk_level(rm["vol20"]),
+        "atr14": None if rm["atr14"] is None else round(rm["atr14"], 3),
+        "atr_pct": None if rm["atr_pct"] is None else round(rm["atr_pct"] * 100, 2),
+        "worst_1d": None if rm["worst_1d"] is None else round(rm["worst_1d"] * 100, 2),
+        "worst_gap": None if rm["worst_gap"] is None else round(rm["worst_gap"] * 100, 2),
     }
 
 
+def load_validation_status(path: str | None = None) -> dict | None:
+    """讀取最近一次策略歷史驗證的摘要（網頁與推播共用同一份文字）；檔案缺漏或格式不符回傳 None。"""
+    data = _read_json(path or VALIDATION_STATUS_FILE)
+    if not isinstance(data, dict) or not data.get("headline"):
+        return None
+    return data
+
+
+def load_validation_series(path: str | None = None) -> dict | None:
+    """讀取最近一次長期驗證的結構化結果（給「回測驗證」頁）。
+
+    檔案缺漏、格式不符、各欄長度對不上都回傳 None，由畫面顯示「尚無資料」，不拿壞資料畫圖。
+    """
+    data = _read_json(path or VALIDATION_SERIES_FILE)
+    if not isinstance(data, dict):
+        return None
+    try:
+        dates = data["dates"]
+        returns = data["returns"]
+        if not isinstance(dates, list) or not dates or len(data["regime"]) != len(dates):
+            return None
+        for name in ("全樣本平均", "S0 技術面"):
+            if len(returns[name]) != len(dates):
+                return None
+        for key in ("verdict", "why", "spec", "sample", "summaries", "diff", "by_regime", "by_year", "generated"):
+            if key not in data:
+                return None
+    except (KeyError, TypeError):
+        return None
+    return data
+
+
+def load_risk_validation(path: str | None = None) -> dict | None:
+    """讀取風險管理功能的歷史驗證結果；缺漏或格式不符回傳 None（畫面就不顯示驗證數字，而不是顯示壞資料）。"""
+    data = _read_json(path or RISK_VALIDATION_FILE)
+    try:
+        q1, q2, q3 = data["q1"], data["q2"], data["q3"]
+        needed = (q1["spearman"]["fwd_vol"]["mean"], q1["spearman"]["abs_mae"]["mean"], q1["works"], q1["levels"]["高"]["mean_abs_mae"],
+                  q2["share_within_limit"], q2["stopped_share"], q2["r_max"], q2["holds"], data["generated"], data["sample"]["first_date"])
+        if any(x is None for x in needed) or not isinstance(q3, dict) or "available" not in q3:
+            return None
+    except (KeyError, TypeError):
+        return None
+    return data
+
+
+def load_validation_report(path: str | None = None) -> str | None:
+    try:
+        with open(path or VALIDATION_REPORT_FILE, encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        return None
+    return text if text.strip() else None
+
+
+def symbol_market(symbol) -> str:
+    """由 Yahoo 代號後綴判斷市場：.TWO 為上櫃，其餘（.TW）為上市。"""
+    return "上櫃" if str(symbol or "").upper().endswith(".TWO") else "上市"
+
+
+def validate_scan_filters(filters: dict) -> list[str]:
+    """回傳條件錯誤清單（空清單代表有效）。"""
+    errors = []
+    market = filters.get("market", "全部")
+    if market not in MARKET_OPTIONS:
+        errors.append(f"市場別必須是 {'、'.join(MARKET_OPTIONS)}")
+    try:
+        min_price = float(filters.get("min_price") or 0)
+        max_price = float(filters.get("max_price") or 0)
+        min_lots = float(filters.get("min_avg_lots") or 0)
+    except (TypeError, ValueError):
+        return errors + ["價格與均量條件必須是數字"]
+    if min_price < 0 or max_price < 0 or min_lots < 0:
+        errors.append("價格與均量條件不可為負數")
+    if min_price > 0 and max_price > 0 and min_price > max_price:
+        errors.append("最低價不可高於最高價")
+    return errors
+
+
+def apply_scan_filters(df: pd.DataFrame, filters: dict) -> pd.DataFrame:
+    """依市場別、收盤價區間、20 日均量篩選掃描結果。
+
+    缺少所需欄位資料的股票不會被當成符合條件，而是被排除並計入 filtered_out。
+    條件矛盾（例如最低價高於最高價）直接拋出 ValueError，不靜默忽略。
+    """
+    errors = validate_scan_filters(filters)
+    if errors:
+        raise ValueError("；".join(errors))
+    if df.empty:
+        return df
+    mask = pd.Series(True, index=df.index)
+    market = filters.get("market", "全部")
+    if market != "全部":
+        mask &= df["market"].eq(market) if "market" in df else False
+    min_price = float(filters.get("min_price") or 0)
+    max_price = float(filters.get("max_price") or 0)
+    if min_price > 0:
+        mask &= (df["close"] >= min_price).fillna(False)
+    if max_price > 0:
+        mask &= (df["close"] <= max_price).fillna(False)
+    min_lots = float(filters.get("min_avg_lots") or 0)
+    if min_lots > 0:
+        mask &= (df["avg_volume"] >= min_lots * 1000).fillna(False) if "avg_volume" in df else False
+    result = df[mask].reset_index(drop=True)
+    result.attrs = dict(df.attrs)
+    stats = dict(df.attrs.get("scan_stats", {}))
+    stats["filtered_out"] = len(df) - len(result)
+    result.attrs["scan_stats"] = stats
+    return result
+
+
+def describe_scan_filters(filters: dict) -> str:
+    """給畫面與推播用的條件說明；沒有任何條件時回傳空字串。"""
+    parts = []
+    if filters.get("market", "全部") != "全部":
+        parts.append(filters["market"])
+    min_price = float(filters.get("min_price") or 0)
+    max_price = float(filters.get("max_price") or 0)
+    if min_price > 0 and max_price > 0:
+        parts.append(f"收盤價 {min_price:g}~{max_price:g}")
+    elif min_price > 0:
+        parts.append(f"收盤價 ≥ {min_price:g}")
+    elif max_price > 0:
+        parts.append(f"收盤價 ≤ {max_price:g}")
+    if float(filters.get("min_avg_lots") or 0) > 0:
+        parts.append(f"20日均量 ≥ {int(float(filters['min_avg_lots']))} 張")
+    return "、".join(parts)
+
+
 def scan_pool(pool, multiplier: float, workers: int = 6) -> pd.DataFrame:
+    """掃描候選清單，並在 DataFrame.attrs 保留成功/排除/錯誤數量供 UI 揭露。"""
     def work(item):
         code, name = item
         try:
-            return score_stock(code, name, multiplier)
-        except Exception as e:
-            logger.warning("%s 掃描失敗：%s", code, e)
-            return None
+            result = score_stock(code, name, multiplier)
+            return result, "qualified" if result is not None else "excluded"
+        except Exception as exc:
+            logger.warning("%s 掃描失敗：%s", code, exc)
+            return None, "error"
 
-    with ThreadPoolExecutor(max_workers=workers) as ex:
-        results = [r for r in ex.map(work, pool) if r]
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        outcomes = list(executor.map(work, pool))
+
+    results = [result for result, status in outcomes if result is not None]
+    stats = {
+        "requested": len(pool),
+        "qualified": len(results),
+        "excluded": sum(status == "excluded" for _, status in outcomes),
+        "errors": sum(status == "error" for _, status in outcomes),
+        "quality_warnings": sum(
+            bool(result and result.get("data_quality") == "注意")
+            for result, _ in outcomes
+        ),
+    }
     df = pd.DataFrame(results)
-    if df.empty:
-        return df
-    return df.sort_values(["score", "vol_ratio"], ascending=False).reset_index(drop=True)
+    if not df.empty:
+        df = df.sort_values(["score", "vol_ratio"], ascending=False).reset_index(drop=True)
+    df.attrs["scan_stats"] = stats
+    return df
 
 
 # ============================================================
@@ -724,29 +1323,92 @@ def send_discord(webhook: str, text: str) -> str:
         return f"Discord ❌ {e}"
 
 
+# 各管道單則訊息上限（需與 send_* 內的截斷長度一致）
+TELEGRAM_LIMIT, LINE_LIMIT, DISCORD_LIMIT = 4000, 4900, 1900
+
+
+def split_message(text: str, limit: int) -> list[str]:
+    """依「每檔股票一個區塊」切成多則訊息，避免超長內容被靜默截斷而漏掉訊號。
+
+    縮排開頭的行屬於上一個區塊；單一區塊本身超過上限時才硬切。
+    """
+    if len(text) <= limit:
+        return [text]
+    blocks: list[str] = []
+    for line in text.split("\n"):
+        if blocks and line[:1] in (" ", "\t"):
+            blocks[-1] += "\n" + line
+        else:
+            blocks.append(line)
+    chunks: list[str] = []
+    current = ""
+    for block in blocks:
+        while len(block) > limit:  # 極端情況：單一區塊過長
+            if current:
+                chunks.append(current)
+                current = ""
+            chunks.append(block[:limit])
+            block = block[limit:]
+        candidate = f"{current}\n{block}" if current else block
+        if len(candidate) <= limit:
+            current = candidate
+        else:
+            chunks.append(current)
+            current = block
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def _send_chunks(label: str, send, text: str, limit: int) -> str:
+    chunks = split_message(text, limit)
+    outcomes = [send(chunk) for chunk in chunks]
+    failed = [o for o in outcomes if "✅" not in o]
+    if not failed:
+        return outcomes[0] if len(outcomes) == 1 else f"{label} ✅（分 {len(outcomes)} 則）"
+    return f"{label} ❌ {len(failed)}/{len(outcomes)} 則失敗：{failed[0]}"
+
+
 def push_message(text: str, cfg: dict) -> list[str]:
     results = []
     if cfg.get("tg_token") and cfg.get("tg_chat"):
-        results.append(send_telegram(cfg["tg_token"], cfg["tg_chat"], text))
+        results.append(_send_chunks(
+            "Telegram", lambda t: send_telegram(cfg["tg_token"], cfg["tg_chat"], t),
+            text, TELEGRAM_LIMIT))
     if cfg.get("line_token") and cfg.get("line_user"):
-        results.append(send_line(cfg["line_token"], cfg["line_user"], text))
+        results.append(_send_chunks(
+            "LINE", lambda t: send_line(cfg["line_token"], cfg["line_user"], t),
+            text, LINE_LIMIT))
     if cfg.get("discord"):
-        results.append(send_discord(cfg["discord"], text))
+        results.append(_send_chunks(
+            "Discord", lambda t: send_discord(cfg["discord"], t), text, DISCORD_LIMIT))
     return results or ["⚠️ 尚未設定任何推播管道"]
 
 
 def format_signals(rows: list[dict], title: str) -> str:
     fav_codes = {w["code"] for w in load_state()["watchlist"]}
     lines = [f"📈 {title}｜{datetime.now(TZ):%m/%d %H:%M}"]
+    today = datetime.now(TZ).strftime("%Y-%m-%d")
     for r in rows:
         star = "⭐" if r["code"] in fav_codes else ""
+        # 讓收到通知的人能自行判斷資料新舊與完整度，而不是只看到分數。
+        data_date = r.get("date", "")
+        date_note = data_date if data_date == today else f"{data_date}（非當日）"
+        inst_status = r.get("institutional_status", "資料不足")
+        inst_note = "法人已納入" if inst_status == "合格" else f"法人未納入（{inst_status}）"
         lines.append(
             f"{star}{r['name']}({r['code']}) 收 {r['close']:.2f}"
             f"（{r['chg']:+.1f}%）分數 {r['score']}\n"
             f"  {r['reasons']}\n"
+            f"  資料日 {date_note}｜{inst_note}\n"
             f"  突破參考 {r['breakout']}｜停損參考 {r['stop']}"
         )
+        if r.get("data_warnings"):
+            lines.append(f"  ⚠️ 資料品質提醒：{r['data_warnings']}")
     lines.append("⚠️ 僅為技術面條件篩選，非投資建議")
+    status = load_validation_status()
+    if status and status.get("short"):
+        lines.append(f"📊 {status['short']}（驗證日 {status.get('as_of', '?')}）")
     return "\n".join(lines)
 
 
@@ -786,6 +1448,33 @@ def push_signals(cfg: dict, df: pd.DataFrame, dedupe: bool = True,
 # ============================================================
 # 排程判斷（notify_job.py 使用）
 # ============================================================
+RUN_STATUS_LABELS = {
+    "ok": "完成",
+    "scan_failed": "掃描失敗：沒有取得任何可用的股票資料",
+    "scan_degraded": "掃描不完整：超過一半的股票抓取失敗",
+    "no_today_data": "沒有取得今日行情（休市日，或資料來源尚未更新）",
+    "push_failed": "推播失敗：至少一個管道沒有送出",
+    "no_channel": "尚未設定任何推播管道，沒有送出任何訊息",
+}
+
+
+def run_status(scanned: pd.DataFrame, results: list[str], require_today: bool, today: str) -> str:
+    """把一次排程的結果歸類，讓呼叫端能分辨「完成」與各種「看起來完成但其實沒做到」的情況。"""
+    if scanned.empty:
+        return "scan_failed"
+    stats = scanned.attrs.get("scan_stats", {})
+    requested = stats.get("requested", 0)
+    if requested and stats.get("errors", 0) * 2 >= requested:
+        return "scan_degraded"
+    if require_today and not (scanned["date"] == today).any():
+        return "no_today_data"
+    if any("❌" in r for r in results):
+        return "push_failed"
+    if any("尚未設定任何推播管道" in r for r in results):
+        return "no_channel"
+    return "ok"
+
+
 def scheduled_run(cfg: dict, force: bool = False):
     """依目前時間決定要做什麼，回傳 (模式, 摘要文字)
     - 平日 09:10–13:30：盤中掃描（同一天不重複推播同一檔）
@@ -807,15 +1496,26 @@ def scheduled_run(cfg: dict, force: bool = False):
         return "idle", "非推播時段"
 
     pool = get_candidate_pool(cfg["pool"], cfg["top_n"])
-    df = scan_pool(pool, cfg["multiplier"])
+    scanned = scan_pool(pool, cfg["multiplier"])
+    # 篩選只決定推播哪些；「是否取得當日資料」必須看篩選前的完整掃描結果，
+    # 否則條件太嚴（篩到 0 檔）會被誤判成沒資料而整個下午重複重試。
+    df = apply_scan_filters(scanned, cfg)
     sig, results = push_signals(cfg, df, dedupe=dedupe, title=title, require_today=req_today)
 
     if mode == "closing":
-        update_state(lambda s: s.update(closing_done=today), parts=("runtime",))
+        # 僅在取得當日有效行情時標記完成；空資料或舊資料應保留重試機會。
+        has_today_data = not scanned.empty and (scanned["date"] == today).any()
+        if has_today_data:
+            update_state(lambda s: s.update(closing_done=today), parts=("runtime",))
 
-    summary = f"{title}：掃描 {len(df)} 檔，達標 {len(sig)} 檔｜" + "、".join(results)
+    status = run_status(scanned, results, require_today=req_today, today=today)
+    condition = describe_scan_filters(cfg)
+    summary = (f"{title}：掃描 {len(scanned)} 檔"
+               + (f"，篩選（{condition}）後 {len(df)} 檔" if condition else "")
+               + f"，達標 {len(sig)} 檔｜" + "、".join(results))
     update_state(
-        lambda s: s.update(last_run={"time": now.strftime("%Y-%m-%d %H:%M"), "summary": summary}),
+        lambda s: s.update(last_run={"time": now.strftime("%Y-%m-%d %H:%M"), "summary": summary,
+                                     "status": status}),
         parts=("runtime",),
     )
     return mode, summary

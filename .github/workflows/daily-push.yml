@@ -1,0 +1,86 @@
+name: Daily push
+
+# 每個交易日台灣時間 16:30（UTC 08:30）掃描並推播盤後總結 —— 目前【沒有啟用】排程。
+# 還沒選定推播管道、也沒設定 Secrets，啟用只會每天失敗。要啟用時：
+#   1. 在 GitHub Actions Secrets 設好 TELEGRAM_TOKEN + TELEGRAM_CHAT_ID（或 LINE／Discord 對應密鑰）
+#   2. 把下面 on: 區塊最前面加回這兩行（排程只會依預設分支 main 上的檔案觸發）：
+#        schedule:
+#          - cron: "30 8 * * 1-5"
+#   3. 先用手動執行（workflow_dispatch，dry_run=false）真實推一次確認收得到。
+# 實際執行的程式碼取自下面 ref 指定的分支（預設開發分支，可用 repository variable APP_REF 改掉）。
+on:
+  push:            # 開發分支上改到相關程式時，用真實資料乾跑一次（不推播、不寫回紀錄）
+    branches:
+      - improve-data-quality-phase1
+    paths:
+      - cloud_job.py
+      - core.py
+      - remote_store.py
+      - .github/workflows/daily-push.yml
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "忽略時段與去重，立即掃描（測試用）"
+        type: boolean
+        default: false
+      dry_run:
+        description: "乾跑：只掃描，不推播也不寫回雲端紀錄"
+        type: boolean
+        default: true
+
+concurrency:
+  group: daily-push
+  cancel-in-progress: false
+
+permissions:
+  contents: write   # 讀寫 app-data 分支（最愛、設定、推播紀錄）
+
+jobs:
+  push:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out application code
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ vars.APP_REF || 'improve-data-quality-phase1' }}
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Scan and push
+        env:
+          STATE_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          STATE_GITHUB_REPO: ${{ github.repository }}
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
+          LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
+          EVENT: ${{ github.event_name }}
+          FORCE: ${{ inputs.force }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          # 只有排程會真的推播；手動執行依輸入（預設乾跑）；其他事件（push）一律乾跑
+          args=""
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            if [ "$FORCE" = "true" ]; then args="$args --force"; fi
+            if [ "$DRY_RUN" != "false" ]; then args="$args --dry-run"; fi
+          elif [ "$EVENT" != "schedule" ]; then
+            args="--force --dry-run"
+          fi
+          echo "event=$EVENT args=[$args]"
+          python cloud_job.py $args | tee job.log
+          exit "${PIPESTATUS[0]}"
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## Daily push"
+            echo '```'
+            cat job.log 2>/dev/null || echo "(no log)"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

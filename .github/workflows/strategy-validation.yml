@@ -1,0 +1,79 @@
+name: Strategy validation (costs, slippage, walk-forward)
+
+on:
+  push:
+    branches:
+      - improve-data-quality-phase1
+    paths:
+      - "backtest_engine.py"
+      - "scripts/validate_strategies.py"
+      - "institutional_history.py"
+      - "market_calendar.py"
+      - "core.py"
+      - "tests/test_backtest_engine.py"
+      - "tests/test_validate_strategies.py"
+      - ".github/workflows/strategy-validation.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Queue instead of cancelling: both runs share the unstable TPEx endpoint and a
+# cancelled run would lose the verified days it had fetched but not yet cached.
+concurrency:
+  group: strategy-validation
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: "pip"
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Run unit tests
+        run: python -m unittest discover -s tests
+      # Same cache as the pilot backtest: verified past-session reports are immutable.
+      - name: Restore verified institutional history cache
+        uses: actions/cache/restore@v5
+        with:
+          path: .cache/institutional-history
+          key: institutional-history-v1-${{ github.run_id }}
+          restore-keys: |
+            institutional-history-v1-
+      - name: Run strategy validation
+        timeout-minutes: 50
+        env:
+          INSTITUTIONAL_HISTORY_CACHE_DIR: .cache/institutional-history
+        run: python scripts/validate_strategies.py
+      - name: Save verified institutional history cache
+        if: always()
+        uses: actions/cache/save@v5
+        with:
+          path: .cache/institutional-history
+          key: institutional-history-v1-${{ github.run_id }}
+      - name: Show report in the run summary
+        if: always()
+        run: |
+          if [ -f strategy_validation_report.md ]; then
+            cat strategy_validation_report.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No report was produced; see the failed step's log." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload validation outputs
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: strategy-validation
+          path: |
+            strategy_validation_report.md
+            strategy_validation_observations.csv
+            strategy_validation_period_returns.csv
+          if-no-files-found: warn
