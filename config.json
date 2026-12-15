@@ -1,10 +1,5 @@
 {
-  "watchlist": [
-    {
-      "code": "2327",
-      "name": "國巨*"
-    }
-  ],
+  "watchlist": [],
   "settings": {
     "interval": 30,
     "pool": "最愛 + 成交值前N名",
