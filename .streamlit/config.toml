@@ -1,0 +1,14 @@
+# 外觀主題。台股慣例「紅漲綠跌」，所以主色不用紅色，避免和漲跌顏色混淆。
+[theme]
+base = "light"
+primaryColor = "#1f4e8c"
+backgroundColor = "#ffffff"
+secondaryBackgroundColor = "#f3f6fb"
+textColor = "#1b2433"
+font = "sans serif"
+
+[browser]
+gatherUsageStats = false
+
+[client]
+toolbarMode = "minimal"

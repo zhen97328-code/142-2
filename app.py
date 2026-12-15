@@ -13,10 +13,25 @@ import forward_test
 import industry
 import institutional_history
 import risk
+import ui_style
 
 st.set_page_config(page_title="台股潛力股助手", page_icon="📈", layout="wide")
-st.title("📈 台股潛力股助手")
-st.caption("技術面條件篩選工具，不構成投資建議。")
+st.markdown(ui_style.CSS, unsafe_allow_html=True)
+_series = core.load_validation_series()
+_verdict = _series["verdict"] if _series else None
+st.markdown(
+    ui_style.hero(
+        "📈 台股潛力股助手",
+        "技術面條件篩選工具，不構成投資建議。",
+        [
+            (f"資料日 {datetime.now(core.TZ).strftime('%Y-%m-%d')}", "info"),
+            ("資料來源：Yahoo Finance、證交所／櫃買中心", "info"),
+            (f"長期驗證：{_verdict}" if _verdict else "長期驗證：尚無資料", ui_style.verdict_tone(_verdict)),
+            ("分數 = 篩選條件，不是漲幅預測", "warn"),
+        ],
+    ),
+    unsafe_allow_html=True,
+)
 
 state = core.load_state()
 S = state["settings"]
@@ -162,6 +177,9 @@ cfg = {
 # ------------------------------------------------------------
 # 圖表與單檔分析
 # ------------------------------------------------------------
+UP_COLOR, DOWN_COLOR = "#d92d20", "#12805c"  # 台股慣例：紅漲綠跌
+
+
 def make_chart(a: dict, mult: float):
     d = a["df"].tail(180)
     recent = a["recent_large_buy"]
@@ -172,37 +190,37 @@ def make_chart(a: dict, mult: float):
     fig.add_trace(
         go.Candlestick(
             x=d.index, open=d["Open"], high=d["High"], low=d["Low"], close=d["Close"],
-            increasing_line_color="red", increasing_fillcolor="red",
-            decreasing_line_color="green", decreasing_fillcolor="green",
+            increasing_line_color=UP_COLOR, increasing_fillcolor=UP_COLOR,
+            decreasing_line_color=DOWN_COLOR, decreasing_fillcolor=DOWN_COLOR,
             name="K線",
         ),
         row=1, col=1,
     )
     fig.add_trace(
-        go.Scatter(x=d.index, y=d["MA5"], name="MA5", line=dict(color="darkorange", width=1.2)),
+        go.Scatter(x=d.index, y=d["MA5"], name="MA5", line=dict(color="#f59e0b", width=1.4)),
         row=1, col=1,
     )
     fig.add_trace(
-        go.Scatter(x=d.index, y=d["MA20"], name="MA20", line=dict(color="royalblue", width=1.4)),
+        go.Scatter(x=d.index, y=d["MA20"], name="MA20", line=dict(color="#2563eb", width=1.6)),
         row=1, col=1,
     )
     if not recent.empty:
         fig.add_trace(
             go.Scatter(
                 x=recent.index, y=recent["Low"] * 0.985, mode="markers",
-                marker=dict(symbol="triangle-up", size=12, color="red"),
+                marker=dict(symbol="triangle-up", size=12, color=UP_COLOR),
                 name=f"近一月放量收紅（>{mult}倍均量；非法人買超）",
             ),
             row=1, col=1,
         )
 
-    colors = ["red" if c > o else "green" for c, o in zip(d["Close"], d["Open"])]
+    colors = [UP_COLOR if c > o else DOWN_COLOR for c, o in zip(d["Close"], d["Open"])]
     fig.add_trace(
         go.Bar(x=d.index, y=d["Volume"] / 1000, marker_color=colors, opacity=0.5, name="成交量（張）"),
         row=2, col=1,
     )
     fig.add_trace(
-        go.Scatter(x=d.index, y=d["Vol_MA20"] / 1000, name="均量 MA20", line=dict(color="purple", width=1.4)),
+        go.Scatter(x=d.index, y=d["Vol_MA20"] / 1000, name="均量 MA20", line=dict(color="#7c3aed", width=1.4)),
         row=2, col=1,
     )
     # 關閉縮放與平移：兩軸鎖定範圍，手機上滑動也不會被圖表攔截
@@ -213,7 +231,12 @@ def make_chart(a: dict, mult: float):
         xaxis_rangeslider_visible=False,
         legend=dict(orientation="h", y=1.04),
         dragmode=False,
+        template="plotly_white",
+        font=dict(size=13),
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="#fbfcfe",
     )
+    fig.update_xaxes(gridcolor="#e9eef6")
+    fig.update_yaxes(gridcolor="#e9eef6")
     return fig
 
 
@@ -461,7 +484,24 @@ def render_risk_panel(hits: pd.DataFrame, imap: dict, imap_messages: list[str]):
         render_risk_validation()
 
 
+SCAN_FIRST_COLUMNS = ["代號", "名稱", "產業", "收盤", "漲跌%", "分數", "量比", "波動等級", "訊號", "分數明細",
+                      "停損參考", "突破參考"]  # 先看這些；其餘資料品質／法人明細排在後面
+
+
+SCAN_COLUMN_CONFIG = {  # 長文字欄位限制寬度，避免把分數明細擠到畫面外
+    "訊號": st.column_config.TextColumn("訊號", width="medium"),
+    "分數明細": st.column_config.TextColumn("分數明細", width="medium"),
+    "品質提醒": st.column_config.TextColumn("品質提醒", width="medium"),
+}
+
+
 def scan_table(df: pd.DataFrame) -> pd.DataFrame:
+    renamed = _scan_rename(df)
+    first = [c for c in SCAN_FIRST_COLUMNS if c in renamed.columns]
+    return renamed[first + [c for c in renamed.columns if c not in first]]
+
+
+def _scan_rename(df: pd.DataFrame) -> pd.DataFrame:
     return df.rename(
         columns={
             "code": "代號", "name": "名稱", "date": "日期", "close": "收盤",
@@ -476,6 +516,7 @@ def scan_table(df: pd.DataFrame) -> pd.DataFrame:
             "foreign_net": "外資買賣超(股)", "trust_net": "投信買賣超(股)",
             "dealer_net": "自營商買賣超(股)", "institutional_total_net": "法人合計(股)",
             "institutional_score": "法人分數",
+            "institutional_market": "法人資料市場", "institutional_source": "法人資料來源",
             "industry": "產業", "risk_level": "波動等級", "vol20": "日波動%(20日)",
             "atr_pct": "ATR%", "worst_1d": "近60日最大單日跌幅%", "worst_gap": "近60日最大跳空%",
         }
@@ -565,7 +606,7 @@ with tab_fav:
                 if ov.empty:
                     st.warning("沒有取得可用資料（或流動性過低被排除）")
                 else:
-                    st.dataframe(scan_table(ov), hide_index=True)
+                    st.dataframe(scan_table(ov), hide_index=True, column_config=SCAN_COLUMN_CONFIG)
 
         st.divider()
         view = st.selectbox("查看個股分析", list(names), format_func=fmt)
@@ -575,8 +616,8 @@ with tab_fav:
 with tab_scan:
     validation = core.load_validation_status()
     if validation:
-        with st.expander("📊 這個排名可信嗎？歷史驗證結果", expanded=True):
-            st.warning(validation["headline"])
+        st.warning("📊 **這個排名可信嗎？** " + validation["headline"])
+        with st.expander("查看歷史驗證的完整細節"):
             for line in validation.get("details", []):
                 st.markdown(f"- {line}")
             st.caption(f"驗證日期：{validation.get('as_of', '?')}｜{validation.get('source', '')}")
@@ -663,9 +704,9 @@ with tab_scan:
                 )
             if hit.empty:
                 st.info("沒有股票達標，以下顯示分數最高的 10 檔")
-                st.dataframe(scan_table(df_scan.head(10)), hide_index=True)
+                st.dataframe(scan_table(df_scan.head(10)), hide_index=True, column_config=SCAN_COLUMN_CONFIG)
             else:
-                st.dataframe(scan_table(hit), hide_index=True)
+                st.dataframe(scan_table(hit), hide_index=True, column_config=SCAN_COLUMN_CONFIG)
             if not hit.empty:
                 render_risk_panel(hit, imap, imap_messages)
             if st.session_state.get("scan_push"):
