@@ -1,0 +1,29 @@
+name: Industry classification probe
+
+on:
+  push:
+    branches:
+      - improve-data-quality-phase1
+    paths:
+      - "scripts/probe_industry.py"
+      - ".github/workflows/industry-probe.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install requests
+        run: python -m pip install --upgrade requests
+      - name: Probe industry endpoints
+        run: python scripts/probe_industry.py
