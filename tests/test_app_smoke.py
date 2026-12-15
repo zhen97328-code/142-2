@@ -115,7 +115,7 @@ class AppSmokeTests(unittest.TestCase):
     def test_every_tab_renders_after_the_stock_tabs(self):
         at = self.run_app(codes=("2330",), current=("2330", "台積電"))
         self.assertHealthy(at)
-        self.assertEqual(len(at.tabs), 4)
+        self.assertEqual(len(at.tabs), 5)
         labels = [b.label for b in at.button]
         self.assertIn("🚀 立即掃描", labels)   # 潛力股掃描 tab
         self.assertIn("📨 測試推播", labels)   # 推播狀態 tab
@@ -135,7 +135,7 @@ class AppSmokeTests(unittest.TestCase):
     def test_no_current_stock_and_empty_favourites(self):
         at = self.run_app(codes=(), current=None)
         self.assertHealthy(at)
-        self.assertEqual(len(at.tabs), 4)
+        self.assertEqual(len(at.tabs), 5)
 
     # ---- every other interaction ------------------------------------------
     @staticmethod
@@ -210,7 +210,7 @@ class AppSmokeTests(unittest.TestCase):
                           history=(pd.DataFrame(), None))
         self.assertHealthy(at)
         self.assertTrue(any("找不到" in e.value for e in at.error))
-        self.assertEqual(len(at.tabs), 4)
+        self.assertEqual(len(at.tabs), 5)
 
     def test_a_failed_price_lookup_is_not_cached(self):
         """A transient Yahoo failure must not keep showing "not found" for minutes."""
@@ -370,7 +370,7 @@ class AppSmokeTests(unittest.TestCase):
         at = self.run_app(codes=("2330",), current=None,
                           extra_patches=[patch.object(core, "load_validation_status", return_value=None)])
         self.assertHealthy(at)
-        self.assertEqual(len(at.tabs), 4)
+        self.assertEqual(len(at.tabs), 5)
 
     def test_real_validation_file_is_shown(self):
         at = self.run_app(codes=("2330",), current=None)
@@ -443,7 +443,7 @@ class AppSmokeTests(unittest.TestCase):
         secrets = {"STATE_GITHUB_TOKEN": "bad\ntoken", "STATE_GITHUB_REPO": "owner/repo"}
         at = self.run_app(codes=("2330",), current=None, extra_patches=self.real_state_patches(secrets))
         self.assertHealthy(at)
-        self.assertEqual(len(at.tabs), 4)
+        self.assertEqual(len(at.tabs), 5)
         self.assertTrue(any("雲端保存失敗" in w.value for w in at.sidebar.warning))
 
     def test_http_layer_blowing_up_does_not_crash_the_app(self):
@@ -453,7 +453,7 @@ class AppSmokeTests(unittest.TestCase):
             *self.real_state_patches(secrets),
             patch.object(remote_store, "_request", side_effect=ValueError("Invalid header value"))])
         self.assertHealthy(at)
-        self.assertEqual(len(at.tabs), 4)
+        self.assertEqual(len(at.tabs), 5)
 
     # ---- 自動推播紀錄（GitHub Actions 寫入雲端）----------------------------------
     def cloud_last_run(self, runtime=None, error=None, local_last=None):
@@ -490,6 +490,48 @@ class AppSmokeTests(unittest.TestCase):
         self.assertIn("本機紀錄", " ".join(m.value for m in at.markdown) + " ".join(
             m.value for m in at.main.markdown if hasattr(m, "value")))
 
+
+    # ---- 回測驗證頁 ----------------------------------------------------------
+    def series_file(self, effects):
+        from scripts import validate_technical_long as L
+        from tests.test_validate_technical_long import planted
+        obs = planted(effects)
+        result = L.evaluate_long(obs)
+        ctx = {"generated": "2026-12-15 10:00", "candidates_requested": 30, "candidates_used": 28, "dropped_text": "無",
+               "n_signal_dates": 80, "n_obs": len(obs), "first_date": "2021-01-04", "last_date": "2023-12-01", "exclusions": {}}
+        payload = L.series_payload(ctx, result, {20: result})
+        path = f"{self.tmp}/series.json"
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, allow_nan=False)
+        return path, payload
+
+    def test_backtest_tab_shows_an_unfavourable_verdict_as_a_warning_with_the_numbers(self):
+        path, payload = self.series_file({"多頭": -0.004, "弱勢": -0.004})
+        at = self.run_app(extra_patches=[patch.object(core, "VALIDATION_SERIES_FILE", path)])
+        self.assertHealthy(at)
+        self.assertTrue(any("較差" in w.value for w in at.warning))
+        self.assertFalse(any("較差" in s.value for s in at.success))
+        text = " ".join(m.value for m in at.markdown)
+        self.assertIn("整體", text)
+        self.assertIn("弱勢", text)
+        self.assertIn("區間", text)
+        baseline = self.run_app(extra_patches=[patch.object(core, "VALIDATION_SERIES_FILE", f"{self.tmp}/none.json")])
+        self.assertEqual(len(at.get("plotly_chart")), len(baseline.get("plotly_chart")) + 1, "the cumulative chart is drawn")
+
+    def test_backtest_tab_without_data_says_so_instead_of_drawing_nothing(self):
+        at = self.run_app(extra_patches=[patch.object(core, "VALIDATION_SERIES_FILE", f"{self.tmp}/missing.json")])
+        self.assertHealthy(at)
+        self.assertTrue(any("沒有可顯示的回測驗證資料" in i.value for i in at.info))
+
+    def test_backtest_tab_refuses_a_misaligned_file(self):
+        path, payload = self.series_file({"多頭": 0.002, "弱勢": 0.002})
+        payload["regime"] = payload["regime"][:-1]
+        json.dump(payload, open(path, "w", encoding="utf-8"), ensure_ascii=False)
+        at = self.run_app(extra_patches=[patch.object(core, "VALIDATION_SERIES_FILE", path)])
+        self.assertHealthy(at)
+        self.assertTrue(any("沒有可顯示的回測驗證資料" in i.value for i in at.info))
+        baseline = self.run_app(extra_patches=[patch.object(core, "VALIDATION_SERIES_FILE", f"{self.tmp}/none.json")])
+        self.assertEqual(len(at.get("plotly_chart")), len(baseline.get("plotly_chart")), "no chart from a bad file")
 
     # ---- 前向追蹤 -----------------------------------------------------------
     def forward_entries(self):

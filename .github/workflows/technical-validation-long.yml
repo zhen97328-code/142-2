@@ -62,4 +62,5 @@ jobs:
           path: |
             technical_validation_report.md
             technical_validation_observations.csv
+            technical_validation_series.json
           if-no-files-found: warn

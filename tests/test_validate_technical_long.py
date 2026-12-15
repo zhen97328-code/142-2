@@ -195,5 +195,54 @@ class ReportTests(unittest.TestCase):
             self.assertIn(needle, text)
 
 
+class SeriesPayloadTests(unittest.TestCase):
+    def payload(self, effects):
+        import json
+        obs = planted(effects)
+        result = L.evaluate_long(obs)
+        sens = {n: L.evaluate_long(obs, n) for n in (5, 10, 20)}
+        ctx = {"generated": "2026-12-15 10:00", "candidates_requested": 30, "candidates_used": 28,
+               "dropped_text": "無", "n_signal_dates": 80, "n_obs": len(obs), "first_date": "a", "last_date": "b",
+               "exclusions": {}}
+        payload = L.series_payload(ctx, result, sens)
+        return payload, result, json.loads(json.dumps(payload, allow_nan=False))   # must be strict JSON
+
+    def test_payload_is_strict_json_and_matches_the_report_numbers(self):
+        payload, result, loaded = self.payload({L.BULL: 0.002, L.WEAK: -0.002})
+        primary = result[v.PRIMARY]
+        self.assertEqual(loaded["verdict"], L.verdict_long(result)[0])
+        self.assertEqual(len(loaded["dates"]), len(primary["series"]))
+        self.assertEqual(loaded["returns"]["S0 技術面"], [float(x) for x in primary["series"]["S0 技術面"]])
+        self.assertAlmostEqual(loaded["diff"]["mean"], primary["diff"]["mean"])
+        self.assertEqual(loaded["by_regime"][L.WEAK]["periods"], primary["regime_counts"][L.WEAK])
+
+    def test_regime_labels_line_up_with_the_dates(self):
+        _, _, loaded = self.payload({L.BULL: 0.0, L.WEAK: 0.0})
+        self.assertEqual(set(loaded["regime"]), {L.BULL, L.WEAK})
+        self.assertEqual(len(loaded["regime"]), len(loaded["dates"]))
+        # planted(): even-numbered signal dates are bull, odd are weak
+        self.assertEqual(loaded["regime"][:2], [L.BULL, L.WEAK])
+
+    def test_unfavourable_verdict_is_carried_through(self):
+        _, _, loaded = self.payload({L.BULL: -0.004, L.WEAK: -0.004})
+        self.assertEqual(loaded["verdict"], "較差")
+        self.assertLess(loaded["diff"]["ci_high"], 0)
+
+    def test_payload_loads_with_the_app_loader_and_broken_files_do_not(self):
+        import json, os, tempfile
+        _, _, loaded = self.payload({L.BULL: 0.002, L.WEAK: 0.002})
+        with tempfile.TemporaryDirectory() as d:
+            good = os.path.join(d, "good.json")
+            json.dump(loaded, open(good, "w"), ensure_ascii=False)
+            self.assertIsNotNone(core.load_validation_series(good))
+            bad = dict(loaded, regime=loaded["regime"][:-1])
+            badp = os.path.join(d, "bad.json")
+            json.dump(bad, open(badp, "w"), ensure_ascii=False)
+            self.assertIsNone(core.load_validation_series(badp))
+            self.assertIsNone(core.load_validation_series(os.path.join(d, "missing.json")))
+            open(os.path.join(d, "junk.json"), "w").write("{not json")
+            self.assertIsNone(core.load_validation_series(os.path.join(d, "junk.json")))
+
+
 if __name__ == "__main__":
     unittest.main()

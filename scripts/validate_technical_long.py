@@ -28,6 +28,7 @@ dividend-adjusted vendor data; locked limit-down exits are not modelled.
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import sys
@@ -194,6 +195,7 @@ def evaluate_long(obs: pd.DataFrame, top: int = UNIVERSE_TOP) -> dict:
             "by_regime": {r: be.paired_bootstrap(diff[regimes == r]) for r in (BULL, WEAK)},
             "by_year": {y: be.paired_bootstrap(diff[years == y]) for y in sorted(set(years))},
             "regime_counts": {r: int((regimes == r).sum()) for r in (BULL, WEAK)},
+            "regime_by_date": {d: str(r) for d, r in regimes.items()},
         }
     return out
 
@@ -278,6 +280,47 @@ def render_report(ctx: dict, result: dict, sensitivity: dict, decomposition: dic
     return "\n".join(lines)
 
 
+def _clean(value):
+    """NaN/inf → None，讓 JSON 合法；其餘轉成一般數字。"""
+    try:
+        x = float(value)
+    except (TypeError, ValueError):
+        return None
+    return x if np.isfinite(x) else None
+
+
+def _box(box: dict) -> dict:
+    return {k: (int(box[k]) if k == "n" else _clean(box.get(k))) for k in ("n", "mean", "ci_low", "ci_high", "p_better") if k in box}
+
+
+def series_payload(ctx: dict, result: dict, sensitivity: dict) -> dict:
+    """網頁「回測驗證」頁讀的結構化結果（主要規格的逐期報酬 + 各項區間）；數字全部來自這次真實執行。"""
+    primary = result[v.PRIMARY]
+    label, why = verdict_long(result)
+    frame = primary["series"]
+    return {
+        "version": 1, "generated": ctx["generated"], "verdict": label, "why": why,
+        "spec": {"horizon": v.PRIMARY[0], "stop": v.PRIMARY[1], "top_n": v.TOP_N, "universe_top": UNIVERSE_TOP,
+                 "signal_spacing": v.SIGNAL_SPACING, "round_trip_cost": _clean(v.COST.round_trip_estimate())},
+        "sample": {"candidates_requested": ctx["candidates_requested"], "candidates_used": ctx["candidates_used"],
+                   "signal_dates": ctx["n_signal_dates"], "observations": ctx["n_obs"],
+                   "first_date": ctx["first_date"], "last_date": ctx["last_date"]},
+        "dates": list(frame.index),
+        "regime": [primary["regime_by_date"].get(d, "") for d in frame.index],
+        "returns": {name: [_clean(x) for x in frame[name]] for name in frame.columns},
+        "summaries": {n: {k: _clean(x) for k, x in sm.items()} for n, sm in primary["summaries"].items()},
+        "diff": _box(primary["diff"]),
+        "by_regime": {r: {**_box(b), "periods": primary["regime_counts"][r]} for r, b in primary["by_regime"].items()},
+        "by_year": {y: _box(b) for y, b in primary["by_year"].items()},
+        "sensitivity": {str(t): {"diff": _box(r[v.PRIMARY]["diff"]),
+                                 "bull": _box(r[v.PRIMARY]["by_regime"][BULL]), "weak": _box(r[v.PRIMARY]["by_regime"][WEAK])}
+                        for t, r in sensitivity.items()},
+        "limitations": ["候選名單是今天成交值最大的股票，已下市或沒落的股票不在其中（存活者偏差）；策略與全樣本共用同一偏差，絕對報酬不可當作實盤預期。",
+                        "行情只以指數 200 日均線粗分兩類，弱勢期期數有限，區間寬是正常的。",
+                        "只涵蓋技術面分數；法人分數需要多年官方日報，未納入。"],
+    }
+
+
 def main():
     start_dt = datetime.now(core.TZ) - timedelta(days=LOOKBACK_DAYS)
     start = start_dt.strftime("%Y-%m-%d")
@@ -314,6 +357,8 @@ def main():
     report = render_report(ctx, result, sensitivity, decomposition)
     Path("technical_validation_report.md").write_text(report, encoding="utf-8")
     obs.to_csv("technical_validation_observations.csv", index=False, encoding="utf-8-sig")
+    Path("technical_validation_series.json").write_text(
+        json.dumps(series_payload(ctx, result, sensitivity), ensure_ascii=False, indent=1, allow_nan=False), encoding="utf-8")
     print(report)
 
 

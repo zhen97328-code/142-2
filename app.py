@@ -352,8 +352,8 @@ def scan_table(df: pd.DataFrame) -> pd.DataFrame:
 # ------------------------------------------------------------
 # 分頁
 # ------------------------------------------------------------
-tab_query, tab_fav, tab_scan, tab_push = st.tabs(
-    ["🔍 查詢", "⭐ 我的最愛", "🚀 潛力股掃描", "🔔 推播狀態"]
+tab_query, tab_fav, tab_scan, tab_backtest, tab_push = st.tabs(
+    ["🔍 查詢", "⭐ 我的最愛", "🚀 潛力股掃描", "🧪 回測驗證", "🔔 推播狀態"]
 )
 
 # ---------- 查詢 ----------
@@ -577,6 +577,78 @@ with tab_scan:
                     for col in ("推薦股平均淨報酬", "全部掃描平均淨報酬"):
                         table[col] = (table[col] * 100).round(2).astype(str) + "%"
                     st.dataframe(table, hide_index=True)
+
+# ---------- 回測驗證 ----------
+def _pct(x, digits=2):
+    return "—" if x is None else f"{x * 100:.{digits}f}%"
+
+
+def _ci(box):
+    if not box or box.get("mean") is None:
+        return "—"
+    return f"{_pct(box['mean'])}（95% 區間 {_pct(box.get('ci_low'))} ～ {_pct(box.get('ci_high'))}，{box.get('n', 0)} 期）"
+
+
+with tab_backtest:
+    series = core.load_validation_series()
+    if series is None:
+        st.info("目前沒有可顯示的回測驗證資料。請在 GitHub 的 Actions 執行「Technical validation」後，把結果放進 validation_series.json。")
+    else:
+        verdict = series["verdict"]
+        (st.success if verdict == "有證據支持" else st.warning)(
+            f"技術面分數長期驗證結論：**{verdict}**。{series['why']}"
+        )
+        spec, sample = series["spec"], series["sample"]
+        st.caption(
+            f"驗證日期 {series['generated']}｜訊號日 {sample['signal_dates']} 個（{sample['first_date']} ～ {sample['last_date']}）｜"
+            f"候選 {sample['candidates_requested']} 檔、取得價格 {sample['candidates_used']} 檔｜"
+            f"每個訊號日取當時成交值前 {spec['universe_top']} 名、再取分數前 {spec['top_n']} 名、持有 {spec['horizon']} 個交易日、"
+            f"隔天開盤進場、來回成本約 {_pct(spec['round_trip_cost'])}"
+        )
+        frame = pd.DataFrame({"date": series["dates"], "regime": series["regime"],
+                              **{k: series["returns"][k] for k in ("S0 技術面", "全樣本平均")}})
+        frame = frame.dropna(subset=["S0 技術面", "全樣本平均"]).reset_index(drop=True)
+        if frame.empty:
+            st.warning("驗證資料裡沒有可用的逐期報酬。")
+        else:
+            fig = go.Figure()
+            for name, color in (("S0 技術面", "#d62728"), ("全樣本平均", "#7f7f7f")):
+                fig.add_trace(go.Scatter(x=frame["date"], y=(1 + frame[name]).cumprod(), mode="lines", name=name,
+                                         line=dict(color=color, width=2)))
+            weak = frame["regime"].eq("弱勢")
+            for i in frame.index[weak]:
+                x1 = frame["date"][i + 1] if i + 1 < len(frame) else frame["date"][i]
+                fig.add_vrect(x0=frame["date"][i], x1=x1, fillcolor="#1f77b4", opacity=0.12, line_width=0)
+            fig.update_layout(title="累積淨值（起點 = 1；藍色底 = 加權指數低於 200 日均線的弱勢期）", height=380,
+                              margin=dict(l=10, r=10, t=50, b=10), yaxis_title="累積淨值")
+            st.plotly_chart(fig, use_container_width=True)
+
+        rows = [{"策略": n, "期數": sm.get("periods"), "每期平均淨報酬": _pct(sm.get("mean")), "中位數": _pct(sm.get("median")),
+                 "勝率": _pct(sm.get("win_rate"), 0), "累積": _pct(sm.get("cumulative")), "最大回撤": _pct(sm.get("max_drawdown"))}
+                for n, sm in series["summaries"].items()]
+        st.dataframe(pd.DataFrame(rows), hide_index=True)
+
+        st.markdown("**技術面分數前段 − 全樣本平均（逐期相減）**")
+        st.markdown(f"- 整體：{_ci(series['diff'])}")
+        for regime, box in series["by_regime"].items():
+            st.markdown(f"- {regime}：{_ci(box)}")
+        for year, box in series["by_year"].items():
+            st.markdown(f"- {year} 年：{_ci(box)}")
+        st.caption("區間包含 0 代表「無法判斷」，不代表「確定無效」；區間全在 0 之下才是「明顯較差」。")
+
+        if series.get("sensitivity"):
+            sens_rows = [{"母體（前 N 名）": k, "整體": _ci(v["diff"]), "多頭": _ci(v["bull"]), "弱勢": _ci(v["weak"])}
+                         for k, v in series["sensitivity"].items()]
+            with st.expander("改變母體大小，結論會變嗎？"):
+                st.dataframe(pd.DataFrame(sens_rows), hide_index=True)
+        with st.expander("限制（請一併閱讀）"):
+            for line in series.get("limitations", []):
+                st.markdown(f"- {line}")
+        report = core.load_validation_report()
+        if report:
+            with st.expander("完整驗證報告"):
+                st.markdown(report)
+    st.caption("這一頁是靜態結果，不會自己更新；新的驗證跑完後要把結果檔放進專案才會更新。")
 
 # ---------- 推播狀態 ----------
 with tab_push:

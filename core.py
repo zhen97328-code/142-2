@@ -45,6 +45,8 @@ DEFAULT_SETTINGS = {
 }
 MARKET_OPTIONS = ["全部", "上市", "上櫃"]
 VALIDATION_STATUS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "validation_status.json")
+VALIDATION_SERIES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "validation_series.json")
+VALIDATION_REPORT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "validation_report.md")
 
 # 常見股票備援對照表（API 無法連線時使用）
 FALLBACK_NAME_TO_CODE = {
@@ -1113,6 +1115,39 @@ def load_validation_status(path: str | None = None) -> dict | None:
     if not isinstance(data, dict) or not data.get("headline"):
         return None
     return data
+
+
+def load_validation_series(path: str | None = None) -> dict | None:
+    """讀取最近一次長期驗證的結構化結果（給「回測驗證」頁）。
+
+    檔案缺漏、格式不符、各欄長度對不上都回傳 None，由畫面顯示「尚無資料」，不拿壞資料畫圖。
+    """
+    data = _read_json(path or VALIDATION_SERIES_FILE)
+    if not isinstance(data, dict):
+        return None
+    try:
+        dates = data["dates"]
+        returns = data["returns"]
+        if not isinstance(dates, list) or not dates or len(data["regime"]) != len(dates):
+            return None
+        for name in ("全樣本平均", "S0 技術面"):
+            if len(returns[name]) != len(dates):
+                return None
+        for key in ("verdict", "why", "spec", "sample", "summaries", "diff", "by_regime", "by_year", "generated"):
+            if key not in data:
+                return None
+    except (KeyError, TypeError):
+        return None
+    return data
+
+
+def load_validation_report(path: str | None = None) -> str | None:
+    try:
+        with open(path or VALIDATION_REPORT_FILE, encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        return None
+    return text if text.strip() else None
 
 
 def symbol_market(symbol) -> str:
