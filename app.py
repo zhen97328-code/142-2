@@ -33,6 +33,23 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+# ------------------------------------------------------------
+# 使用者身分：網址裡的 ?u=金鑰（不需登入）。沒有或格式不對就發一把新的。
+# 金鑰只存在使用者自己的網址；伺服器與雲端只保存它的雜湊值。
+# ------------------------------------------------------------
+def _identify_user() -> tuple[str, bool]:
+    token = st.query_params.get("u")
+    uid = core.user_id_from_token(token)
+    if uid is not None:
+        return uid, False
+    token = core.new_user_token()
+    st.query_params["u"] = token
+    return core.user_id_from_token(token), True
+
+
+_uid, _new_user = _identify_user()
+core.set_user(_uid)  # 每個工作階段各自的執行緒；之後所有最愛、設定的讀寫都屬於這位使用者
+
 state = core.load_state()
 S = state["settings"]
 
@@ -112,6 +129,19 @@ def cached_news(code: str, name: str | None):
 # 側邊欄：掃描 / 推播設定
 # ------------------------------------------------------------
 with st.sidebar:
+    st.subheader("👤 你的專屬空間")
+    if _new_user:
+        st.warning("**請現在就把這個網址加入書籤。** 你的最愛與設定綁在網址裡的專屬金鑰上，"
+                   "沒有帳號密碼；換瀏覽器或網址遺失，就找不回這份清單。")
+    else:
+        st.caption("最愛與設定存在你網址裡的專屬金鑰上（不用登入）。請把這個網址加入書籤；"
+                   "知道這個網址的人，就能看到並修改你的清單，請不要公開貼出。")
+    _shared = core.shared_config()
+    if _shared and _shared.get("watchlist") and not state["watchlist"]:
+        if st.button(f"📥 匯入舊的共用最愛（{len(_shared['watchlist'])} 檔）"):
+            _added = core.import_shared_watchlist()
+            st.success(f"已匯入 {_added} 檔到你的清單。")
+            st.rerun()
     sync_slot = st.empty()  # 內容在整個腳本跑完後才填，才能反映這次操作（新增最愛、儲存設定）的同步結果
     st.header("⚙️ 掃描與推播設定")
     pool = st.selectbox(
@@ -150,7 +180,7 @@ with st.sidebar:
     atr_multiple = st.number_input("ATR 停損倍數", 0.5, 6.0, float(S.get("atr_multiple", 2.0)), step=0.5)
     risk_settings = {"capital": capital, "risk_pct": risk_pct, "max_weight_pct": max_weight_pct, "atr_multiple": atr_multiple}
 
-    if st.button("💾 儲存設定（排程程式會讀取）"):
+    if st.button("💾 儲存設定"):
         if filter_errors:
             st.error("篩選條件有誤，未儲存。")
         else:
@@ -642,10 +672,13 @@ with tab_scan:
             st.session_state["scan_push"] = None
             st.session_state["forward_note"] = None
             st.session_state["forward_log"] = None
-            if pool == "我的最愛":
-                st.session_state["forward_note"] = ("skipped", "前向追蹤只記錄「成交值排行」的掃描；我的最愛的範圍太小、不能代表整體。")
-            elif filter_errors or df_scan.empty:
+            if filter_errors or df_scan.empty:
                 st.session_state["forward_note"] = ("skipped", "沒有可記錄的掃描結果。")
+            elif not core.is_standard_scan(pool, top_n, min_score, multiplier, filters):
+                st.session_state["forward_note"] = (
+                    "skipped",
+                    "前向追蹤是所有人共用的一份紀錄，只收「標準設定」的掃描，才能每天互相比較。"
+                    "要列入：掃描範圍選「成交值前N名」、成交值前 50 名、最低分數 4、爆量倍數 2.0、結果篩選全部不限。")
             else:
                 st.session_state["forward_note"] = forward_test.record_scan(df_scan, filters, min_score)
             if push_now and not df_scan.empty:
