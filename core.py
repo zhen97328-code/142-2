@@ -1,9 +1,12 @@
 """core.py — 台股分析核心（不依賴任何 UI），由 app.py 與 notify_job.py 共用"""
+import contextlib
 import dataclasses
+import hashlib
 import json
 import logging
 import os
 import re
+import secrets
 import tempfile
 import threading
 import time
@@ -88,7 +91,64 @@ def get_secret(name: str, default: str = "") -> str:
 _LOCK = threading.Lock()
 
 
+# ------------------------------------------------------------
+# 多人使用：每個人有自己的最愛與設定
+# 身分 = 網址裡的隨機金鑰（?u=...），不需要登入。金鑰只存在使用者的網址裡；
+# 伺服器與雲端只保存它的雜湊值，所以從雲端檔名無法反推出別人的專屬連結。
+# 每個 Streamlit 工作階段在自己的執行緒執行，目前使用者放在 thread-local。
+# ------------------------------------------------------------
+_CTX = threading.local()
+_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
+_USERS_REMOTE: dict[str, dict] = {}
+_MAX_TRACKED_USERS = 2000
+
+
+def new_user_token() -> str:
+    return secrets.token_urlsafe(16)  # 128 位元隨機
+
+
+def user_id_from_token(token) -> str | None:
+    """金鑰格式不對一律回傳 None（呼叫端會改發新的），不嘗試「修正」。"""
+    if not isinstance(token, str) or not _TOKEN_RE.match(token):
+        return None
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()[:32]
+
+
+def set_user(user_id: str | None) -> None:
+    _CTX.user = user_id
+
+
+def current_user() -> str | None:
+    return getattr(_CTX, "user", None)
+
+
+@contextlib.contextmanager
+def user_scope(user_id: str | None):
+    previous = current_user()
+    set_user(user_id)
+    try:
+        yield
+    finally:
+        set_user(previous)
+
+
+def _remote_state() -> dict:
+    """雲端同步狀態：每位使用者各自一份（沒有使用者時用全域那份，排程程式與舊測試沿用）。"""
+    uid = current_user()
+    if uid is None:
+        return _REMOTE
+    state = _USERS_REMOTE.get(uid)
+    if state is None:
+        if len(_USERS_REMOTE) >= _MAX_TRACKED_USERS:
+            _USERS_REMOTE.pop(next(iter(_USERS_REMOTE)))
+        state = _USERS_REMOTE[uid] = {"state": "unknown", "error": "", "last_attempt": 0.0, "last_payload": None}
+    return state
+
+
 def _config_file() -> str:
+    uid = current_user()
+    if uid:
+        return os.path.join(DATA_DIR, "users", f"{uid}.json")  # 個人的最愛 + 設定
     return os.path.join(DATA_DIR, "config.json")  # 最愛清單 + 設定（網頁寫入）
 
 
@@ -119,7 +179,9 @@ def _write_json_if_changed(path: str, obj: dict) -> None:
                 return  # 內容沒變就不寫，避免產生無意義的 git 變更
     except FileNotFoundError:
         pass
-    fd, tmp = tempfile.mkstemp(dir=DATA_DIR, suffix=".tmp")
+    folder = os.path.dirname(path) or "."
+    os.makedirs(folder, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=folder, suffix=".tmp")
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(text)
     os.replace(tmp, path)  # 原子寫入
@@ -145,14 +207,24 @@ def _safe_error(exc: Exception) -> str:
 
 
 def _remote_config():
+    R = _remote_state()
     try:
         cfg = remote_store.load_config(get_secret)
     except Exception as exc:
-        _REMOTE.update(state="error", error=_safe_error(exc), config_error=True)
+        R.update(state="error", error=_safe_error(exc), config_error=True)
         return None
-    if _REMOTE.get("config_error"):  # Secrets 已修好：清掉設定錯誤，重新與雲端確認
-        _REMOTE.update(state="unknown", error="", config_error=False)
+    if R.get("config_error"):  # Secrets 已修好：清掉設定錯誤，重新與雲端確認
+        R.update(state="unknown", error="", config_error=False)
     return cfg
+
+
+def _state_remote_config():
+    """最愛與設定在雲端的位置：每位使用者一個檔案（users/<雜湊>.json），沒有使用者時沿用 config.json。"""
+    cfg = _remote_config()
+    uid = current_user()
+    if cfg is None or uid is None:
+        return cfg
+    return dataclasses.replace(cfg, path=f"users/{uid}.json")
 
 
 def _config_payload(state: dict) -> dict:
@@ -184,15 +256,16 @@ def fetch_cloud_runtime() -> tuple[dict | None, str | None]:
 def sync_status() -> dict:
     """給介面顯示：enabled / state / error / message。"""
     with _REMOTE_LOCK:
+        R = _remote_state()
         cfg = _remote_config()
-        if cfg is None and _REMOTE["state"] != "error":
+        if cfg is None and R["state"] != "error":
             return {"enabled": False, "state": "off", "error": "",
                     "message": "未設定雲端保存：Streamlit 重啟後，最愛與設定可能遺失。"
                                "（需在 Secrets 設定 STATE_GITHUB_TOKEN 與 STATE_GITHUB_REPO）"}
-        state = _REMOTE["state"]
+        state = R["state"]
         if state == "error":
-            return {"enabled": cfg is not None, "state": "error", "error": _REMOTE["error"],
-                    "message": f"雲端保存失敗：{_REMOTE['error']}。資料目前只存在本機，重啟前可能遺失。"}
+            return {"enabled": cfg is not None, "state": "error", "error": R["error"],
+                    "message": f"雲端保存失敗：{R['error']}。資料目前只存在本機，重啟前可能遺失。"}
         if state == "unknown":
             return {"enabled": True, "state": "unknown", "error": "",
                     "message": "雲端保存已啟用，尚未與雲端確認（第一次儲存時會同步）。"}
@@ -203,38 +276,40 @@ def sync_status() -> dict:
 def _restore_from_remote() -> None:
     """本機沒有設定檔（例如剛重啟）時，從雲端讀回；失敗只記錄狀態、稍後重試，不會覆蓋雲端。"""
     with _REMOTE_LOCK:
-        cfg = _remote_config()
-        if cfg is None or _REMOTE["state"] in ("synced", "empty"):
+        R = _remote_state()
+        cfg = _state_remote_config()
+        if cfg is None or R["state"] in ("synced", "empty"):
             return
-        if time.time() - _REMOTE["last_attempt"] < REMOTE_RETRY_SECONDS:
+        if time.time() - R["last_attempt"] < REMOTE_RETRY_SECONDS:
             return
-        _REMOTE["last_attempt"] = time.time()
+        R["last_attempt"] = time.time()
         try:
             data, _sha = remote_store.fetch(cfg)
         except Exception as exc:  # 雲端保存出任何狀況都不能讓網站當掉
-            _REMOTE.update(state="error", error=_safe_error(exc))
+            R.update(state="error", error=_safe_error(exc))
             logger.warning("雲端設定讀取失敗：%s", _safe_error(exc))
             return
         if data is None:
-            _REMOTE.update(state="empty", error="")
+            R.update(state="empty", error="")
             return
         os.makedirs(DATA_DIR, exist_ok=True)
         _write_json_if_changed(_config_file(), data)
-        _REMOTE.update(state="synced", error="", last_payload=data)
+        R.update(state="synced", error="", last_payload=data)
         logger.info("已從雲端還原 %s 檔最愛", len(data.get("watchlist", [])))
 
 
 def _push_config(state: dict) -> None:
     """本機寫入成功後同步到雲端。任何失敗都記錄為 error 狀態（介面會顯示），本機資料不受影響。"""
     with _REMOTE_LOCK:
-        cfg = _remote_config()
+        R = _remote_state()
+        cfg = _state_remote_config()
         if cfg is None:
             return
         payload = _config_payload(state)
-        if _REMOTE["state"] == "synced" and _REMOTE["last_payload"] == payload:
+        if R["state"] == "synced" and R["last_payload"] == payload:
             return
         try:
-            if _REMOTE["state"] not in ("synced", "empty"):
+            if R["state"] not in ("synced", "empty"):
                 # 還沒確認過雲端內容：先讀，雲端已有不同資料就合併，避免用空白/部分資料覆蓋
                 remote, _sha = remote_store.fetch(cfg)
                 if remote is not None and remote != payload:
@@ -246,10 +321,43 @@ def _push_config(state: dict) -> None:
                         _config_file(), {"watchlist": state["watchlist"], "settings": state["settings"]})
             remote_store.push(cfg, payload)
         except Exception as exc:
-            _REMOTE.update(state="error", error=_safe_error(exc))
+            R.update(state="error", error=_safe_error(exc))
             logger.warning("雲端設定同步失敗：%s", _safe_error(exc))
             return
-        _REMOTE.update(state="synced", error="", last_payload=payload)
+        R.update(state="synced", error="", last_payload=payload)
+
+
+def shared_config() -> dict | None:
+    """多人化之前「全站共用」的最愛與設定；沒有（或讀不到）回傳 None。供使用者一次性匯入自己的清單。"""
+    with user_scope(None):
+        config = _read_json(_config_file())
+        if config is None:
+            _restore_from_remote()
+            config = _read_json(_config_file())
+    return config if isinstance(config, dict) else None
+
+
+def import_shared_watchlist() -> int:
+    """把舊的共用最愛加進目前使用者的清單（已有的略過）。回傳新增檔數；不改動共用那份。"""
+    config = shared_config()
+    added = 0
+    for item in (config or {}).get("watchlist", []):
+        if isinstance(item, dict) and item.get("code") and add_favorite(item["code"], item.get("name")):
+            added += 1
+    return added
+
+
+STANDARD_SCAN = {"pool": "成交值前N名", "top_n": DEFAULT_SETTINGS["top_n"], "min_score": DEFAULT_SETTINGS["min_score"],
+                 "multiplier": DEFAULT_SETTINGS["multiplier"], "market": "全部", "min_price": 0.0, "max_price": 0.0,
+                 "min_avg_lots": 0}
+
+
+def is_standard_scan(pool, top_n, min_score, multiplier, filters: dict) -> bool:
+    """前向追蹤是全站共用的一份紀錄，只收「標準設定」的掃描，才能讓每天的紀錄互相比較，
+    不會因為某位使用者的自訂範圍或最愛清單而混進不同的股票池。"""
+    actual = {"pool": pool, "top_n": int(top_n), "min_score": int(min_score), "multiplier": float(multiplier),
+              **{k: filters.get(k) for k in ("market", "min_price", "max_price", "min_avg_lots")}}
+    return all(actual[k] == STANDARD_SCAN[k] for k in STANDARD_SCAN)
 
 
 def load_state() -> dict:
@@ -265,8 +373,8 @@ def load_state() -> dict:
         _restore_from_remote()
         config = _read_json(_config_file())
     runtime = _read_json(_runtime_file())
-    if config is None and runtime is None:
-        config = runtime = _read_json(_legacy_file())
+    if config is None and runtime is None and current_user() is None:
+        config = runtime = _read_json(_legacy_file())  # 舊版單檔只給「沒有使用者」的舊流程；個人空間一律從空白開始
     if config:
         state["watchlist"] = config.get("watchlist", [])
         state["settings"].update(config.get("settings", {}))

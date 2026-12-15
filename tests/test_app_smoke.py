@@ -23,6 +23,7 @@ import industry
 import institutional_history
 import risk
 
+TEST_TOKEN = "T" * 22
 APP = str(Path(__file__).resolve().parents[1] / "app.py")
 TODAY = datetime.now(core.TZ).strftime("%Y-%m-%d")
 
@@ -64,12 +65,18 @@ TREND_OK = {
 }
 
 
+def at_sliders(at):
+    return list(at.sidebar.slider)
+
+
 class AppSmokeTests(unittest.TestCase):
     def setUp(self):
         # app.py caches price/news lookups for minutes; clear so each test sees its own fixtures
         st.cache_data.clear()
         # cloud-sync state is module-global; keep one test's failure from leaking into the next
         core._REMOTE.update(state="unknown", error="", last_attempt=0.0, last_payload=None, config_error=False)
+        core._USERS_REMOTE.clear()
+        self.addCleanup(core.set_user, None)  # AppTest 在測試的執行緒內跑腳本，使用者身分不能漏到下一個測試
         # 掃描會寫前向追蹤紀錄：用暫存資料夾，並固定「現在」為今天收盤後，避免測試依賴實際時間
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp, True)
@@ -86,9 +93,9 @@ class AppSmokeTests(unittest.TestCase):
         patch.object(forward_test, "now_taipei", return_value=day.replace(hour=hour, minute=minute)).start()
 
     def run_app(self, codes=("2330",), current=("2330", "股票2330"), before=None,
-                history=None, snapshot=None, extra_patches=(), history_fn=None):
+                history=None, snapshot=None, extra_patches=(), history_fn=None, with_user=True, token=None, real_state=False):
         patches = [
-            patch.object(core, "load_state", side_effect=fake_state(codes)),
+            *([] if real_state else [patch.object(core, "load_state", side_effect=fake_state(codes))]),
             (patch.object(core, "fetch_tw_stock_df", side_effect=history_fn) if history_fn else
              patch.object(core, "fetch_tw_stock_df",
                           return_value=history if history is not None else (prices(), "2330.TW"))),
@@ -102,6 +109,8 @@ class AppSmokeTests(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
         at = AppTest.from_file(APP, default_timeout=60)
+        if with_user:
+            at.query_params["u"] = token or TEST_TOKEN  # 有專屬金鑰 = 已經在使用的人；沒給才會被當成新來的
         if current:
             at.session_state["current"] = current
         if before:
@@ -320,7 +329,7 @@ class AppSmokeTests(unittest.TestCase):
         scan_tables = [d for d in at.dataframe if "分數" in list(d.value.columns)]
         self.assertEqual(scan_tables, [], "invalid filters must not silently show results")
         with patch.object(core, "save_settings") as save:
-            self.button(at, "💾 儲存設定（排程程式會讀取）").click().run()
+            self.button(at, "💾 儲存設定").click().run()
             save.assert_not_called()
 
     def test_valid_filters_are_saved_with_the_settings(self):
@@ -328,7 +337,7 @@ class AppSmokeTests(unittest.TestCase):
         self.market_box(at).set_value("上櫃")
         self.number(at, "最低收盤價").set_value(20.0)
         with patch.object(core, "save_settings") as save:
-            self.button(at, "💾 儲存設定（排程程式會讀取）").click().run()
+            self.button(at, "💾 儲存設定").click().run()
             save.assert_called_once()
             saved = save.call_args[0][0]
         self.assertEqual(saved["market"], "上櫃")
@@ -652,7 +661,7 @@ class AppSmokeTests(unittest.TestCase):
         at = self.run_app(codes=("2330",), current=None)
         self.number(at, "本金").set_value(2_000_000)
         with patch.object(core, "save_settings") as save:
-            self.button(at, "💾 儲存設定（排程程式會讀取）").click().run()
+            self.button(at, "💾 儲存設定").click().run()
             saved = save.call_args[0][0]
         self.assertEqual(saved["capital"], 2_000_000)
         self.assertEqual(saved["risk_pct"], 1.0)
@@ -688,8 +697,21 @@ class AppSmokeTests(unittest.TestCase):
     def test_favourites_scan_is_not_recorded(self):
         at = self.scan_once(lambda a: self.pool_box(a).set_value("我的最愛"))
         self.assertHealthy(at)
-        self.assertIn("我的最愛", " ".join(c.value for c in at.caption))
+        self.assertIn("標準設定", " ".join(c.value for c in at.caption))
         self.assertEqual(self.forward_entries(), [])
+
+    def test_custom_settings_scan_is_not_recorded_in_the_shared_log(self):
+        for change in (lambda a: self.pool_box(a).set_value("最愛 + 成交值前N名"),
+                       lambda a: next(x for x in at_sliders(a) if x.label == "成交值前 N 名").set_value(100),
+                       lambda a: next(x for x in at_sliders(a) if x.label.startswith("最低分數")).set_value(6)):
+            def both(a, change=change):
+                self.pool_box(a).set_value("成交值前N名")
+                change(a)
+            at = self.scan_once(both)
+            self.assertHealthy(at)
+            if not any("標準設定" in c.value for c in at.caption):
+                self.fail("custom scan should explain why it is not recorded")
+            self.assertEqual(self.forward_entries(), [])
 
     def test_second_scan_same_day_does_not_overwrite(self):
         at = self.scan_once(lambda a: self.pool_box(a).set_value("成交值前N名"))
@@ -727,3 +749,80 @@ class AppSmokeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PerUserTests(unittest.TestCase):
+    """每個人有自己的最愛與設定；身分只來自網址的 ?u= 金鑰。"""
+
+    setUp = AppSmokeTests.setUp
+    run_app = AppSmokeTests.run_app
+    set_now = staticmethod(AppSmokeTests.set_now)
+    button = staticmethod(AppSmokeTests.button)
+
+    TOKEN_A, TOKEN_B = "A" * 22, "B" * 22
+
+    def sidebar_text(self, at):
+        return " ".join([*(w.value for w in at.sidebar.warning), *(c.value for c in at.sidebar.caption),
+                         *(m.value for m in at.sidebar.markdown)])
+
+    def test_visitor_without_a_key_gets_a_new_one_and_a_bookmark_warning(self):
+        at = self.run_app(with_user=False, real_state=True, current=None)
+        self.assertFalse(at.exception)
+        key = at.query_params["u"][0] if isinstance(at.query_params["u"], list) else at.query_params["u"]
+        self.assertIsNotNone(core.user_id_from_token(key))
+        self.assertIn("加入書籤", self.sidebar_text(at))
+
+    def test_two_visitors_get_different_keys(self):
+        keys = set()
+        for _ in range(2):
+            at = self.run_app(with_user=False, real_state=True, current=None)
+            k = at.query_params["u"]
+            keys.add(k[0] if isinstance(k, list) else k)
+        self.assertEqual(len(keys), 2)
+
+    def test_malformed_key_is_replaced_not_trusted(self):
+        at = self.run_app(token="../../x", real_state=True, current=None)
+        self.assertFalse(at.exception)
+        k = at.query_params["u"]
+        k = k[0] if isinstance(k, list) else k
+        self.assertNotEqual(k, "../../x")
+        self.assertIsNotNone(core.user_id_from_token(k))
+
+    def test_returning_visitor_is_not_told_to_bookmark_again(self):
+        at = self.run_app(real_state=True, current=None)
+        self.assertNotIn("請現在就把這個網址加入書籤", self.sidebar_text(at))
+        self.assertIn("專屬金鑰", self.sidebar_text(at))
+
+    def test_favourites_are_private_to_each_key(self):
+        with core.user_scope(core.user_id_from_token(self.TOKEN_A)):
+            core.add_favorite("2330", "台積電")
+        at_a = self.run_app(token=self.TOKEN_A, real_state=True, current=None)
+        at_b = self.run_app(token=self.TOKEN_B, real_state=True, current=None)
+        texts = lambda at: " ".join(i.value for i in at.info)
+        self.assertNotIn("尚無最愛股票", texts(at_a))
+        self.assertIn("尚無最愛股票", texts(at_b))
+        with core.user_scope(core.user_id_from_token(self.TOKEN_B)):
+            self.assertEqual(core.load_state()["watchlist"], [])
+
+    def test_saving_settings_only_changes_that_users_settings(self):
+        at = self.run_app(token=self.TOKEN_A, real_state=True, current=None)
+        next(s for s in at.sidebar.slider if s.label == "成交值前 N 名").set_value(120)
+        self.button(at, "💾 儲存設定").click().run()
+        with core.user_scope(core.user_id_from_token(self.TOKEN_A)):
+            self.assertEqual(core.load_state()["settings"]["top_n"], 120)
+        with core.user_scope(core.user_id_from_token(self.TOKEN_B)):
+            self.assertEqual(core.load_state()["settings"]["top_n"], core.DEFAULT_SETTINGS["top_n"])
+
+    def test_import_button_appears_for_an_empty_list_and_copies_the_old_shared_favourites(self):
+        core.add_favorite("2330", "台積電")            # 多人化之前的共用資料
+        at = self.run_app(token=self.TOKEN_A, real_state=True, current=None)
+        label = next(b.label for b in at.sidebar.button if "匯入舊的共用最愛" in b.label)
+        self.button(at, label).click().run()
+        with core.user_scope(core.user_id_from_token(self.TOKEN_A)):
+            self.assertEqual([w["code"] for w in core.load_state()["watchlist"]], ["2330"])
+        at_after = self.run_app(token=self.TOKEN_A, real_state=True, current=None)
+        self.assertFalse([b for b in at_after.sidebar.button if "匯入舊的共用最愛" in b.label])
+
+    def test_no_import_button_when_there_is_nothing_to_import(self):
+        at = self.run_app(token=self.TOKEN_A, real_state=True, current=None)
+        self.assertFalse([b for b in at.sidebar.button if "匯入舊的共用最愛" in b.label])
