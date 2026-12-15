@@ -1,4 +1,4 @@
-"""app.py — 台股潛力股助手（Streamlit 介面）
+"""app.py — 散戶救星（Streamlit 介面）
 啟動：streamlit run app.py
 """
 from datetime import datetime, timedelta
@@ -15,13 +15,13 @@ import institutional_history
 import risk
 import ui_style
 
-st.set_page_config(page_title="台股潛力股助手", page_icon="📈", layout="wide")
+st.set_page_config(page_title="散戶救星", page_icon="📈", layout="wide")
 st.markdown(ui_style.CSS, unsafe_allow_html=True)
 _series = core.load_validation_series()
 _verdict = _series["verdict"] if _series else None
 st.markdown(
     ui_style.hero(
-        "📈 台股潛力股助手",
+        "📈 散戶救星",
         "技術面條件篩選工具，不構成投資建議。",
         [
             (f"資料日 {datetime.now(core.TZ).strftime('%Y-%m-%d')}", "info"),
