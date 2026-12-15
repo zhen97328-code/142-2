@@ -1,5 +1,10 @@
 {
-  "watchlist": [],
+  "watchlist": [
+    {
+      "code": "0050",
+      "name": "元大台灣50"
+    }
+  ],
   "settings": {
     "interval": 30,
     "pool": "最愛 + 成交值前N名",
