@@ -643,7 +643,7 @@ with tab_scan:
             imap, imap_messages = industry_map()
             df_scan = df_scan.assign(industry=df_scan["code"].map(lambda c: imap.get(c, {}).get("industry", "未知")))
             hit = df_scan[df_scan["score"] >= min_score]
-            st.caption(f"達標 {len(hit)} 檔｜結果依技術條件排序，非報酬保證")
+            st.caption(f"達標 {len(hit)} 檔｜分數是篩選條件，用來縮小要看的範圍，不是漲幅預測，也非報酬保證")
             with st.expander("分數怎麼算？各項目有效嗎？"):
                 st.markdown(
                     """
