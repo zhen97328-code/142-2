@@ -483,7 +483,7 @@ class AppSmokeTests(unittest.TestCase):
 
     def test_no_record_anywhere_explains_how_pushes_run(self):
         at = self.cloud_last_run(None, None)
-        self.assertTrue(any("GitHub Actions" in i.value for i in at.info))
+        self.assertTrue(any("沒有啟用雲端自動推播" in i.value for i in at.info))
 
     def test_local_record_is_used_when_cloud_has_none(self):
         at = self.cloud_last_run(None, None, local_last={"time": "2026-12-14 10:00", "summary": "本機紀錄", "status": "ok"})

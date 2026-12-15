@@ -448,12 +448,21 @@ def fetch_tw_stock_df(stock_code: str, start_date: str):
     candidates = (
         [clean] if clean.endswith((".TW", ".TWO")) else [f"{clean}.TW", f"{clean}.TWO"]
     )
-    for symbol in candidates:
+    for position, symbol in enumerate(candidates):
+        # 上櫃股票先試 .TW 一定會 404；這是預期的探測，不要讓 yfinance 的 ERROR 洗版。
+        # 只在「後面還有備選代號」時降低噪音；最後一個代號失敗仍照常顯示。
+        probing = position < len(candidates) - 1
+        yf_logger = logging.getLogger("yfinance")
+        previous_level = yf_logger.level
+        if probing:
+            yf_logger.setLevel(logging.CRITICAL)
         try:
             df = yf.Ticker(symbol).history(start=start_date, end=end_date)
         except Exception as e:
             logger.warning("%s 取得失敗：%s", symbol, e)
             continue
+        finally:
+            yf_logger.setLevel(previous_level)
         if not df.empty:
             if isinstance(df.columns, pd.MultiIndex):
                 df.columns = df.columns.get_level_values(0)
