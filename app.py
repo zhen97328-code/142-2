@@ -10,7 +10,9 @@ from plotly.subplots import make_subplots
 
 import core
 import forward_test
+import industry
 import institutional_history
+import risk
 
 st.set_page_config(page_title="台股潛力股助手", page_icon="📈", layout="wide")
 st.title("📈 台股潛力股助手")
@@ -41,6 +43,19 @@ def cloud_runtime():
         return _cached_cloud_runtime(), None
     except _CloudRuntimeFailed as exc:
         return None, str(exc)
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _cached_industry():
+    return industry.fetch_industry_map()
+
+
+def industry_map():
+    """回傳 (代號 -> 產業, 訊息清單)；任何失敗都不會讓頁面壞掉，訊息會顯示在畫面上。"""
+    try:
+        return _cached_industry()
+    except Exception as exc:  # 產業資料是輔助資訊，抓不到不能影響掃描
+        return {}, [f"產業資料無法使用：{type(exc).__name__}"]
 
 
 class _NotCacheable(Exception):
@@ -112,6 +127,14 @@ with st.sidebar:
     if filter_errors:
         st.error("篩選條件有誤：" + "；".join(filter_errors))
 
+    st.subheader("🛡️ 風險管理")
+    st.caption("只用來試算部位大小與停損，不會改變分數。停損價不保證成交，跳空時實際虧損可能更大。")
+    capital = st.number_input("本金（元）", 10_000, 1_000_000_000, int(S.get("capital", 1_000_000)), step=100_000)
+    risk_pct = st.number_input("每筆最多虧本金的 %", 0.1, 10.0, float(S.get("risk_pct", 1.0)), step=0.1)
+    max_weight_pct = st.number_input("單檔最多佔本金的 %", 1.0, 100.0, float(S.get("max_weight_pct", 20.0)), step=1.0)
+    atr_multiple = st.number_input("ATR 停損倍數", 0.5, 6.0, float(S.get("atr_multiple", 2.0)), step=0.5)
+    risk_settings = {"capital": capital, "risk_pct": risk_pct, "max_weight_pct": max_weight_pct, "atr_multiple": atr_multiple}
+
     if st.button("💾 儲存設定（排程程式會讀取）"):
         if filter_errors:
             st.error("篩選條件有誤，未儲存。")
@@ -120,7 +143,7 @@ with st.sidebar:
                 {
                     "pool": pool, "top_n": top_n, "min_score": min_score,
                     "multiplier": multiplier, "interval": interval, "tg_chat": tg_chat.strip(),
-                    **filters,
+                    **filters, **risk_settings,
                 }
             )
             st.success("已儲存")
@@ -295,6 +318,32 @@ def render_stock(code: str, name: str | None, mult: float, key_prefix: str) -> b
     for line in a["advice"]:
         st.write(line)
 
+    rm = risk.risk_metrics(df)
+    st.markdown("**🛡️ 風險指標與部位試算**")
+    if rm["vol20"] is None:
+        st.info("歷史資料不足 21 個交易日，無法計算波動度。")
+    else:
+        level = risk.risk_level(rm["vol20"])
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("波動等級（近 20 日）", level, f"日波動 {rm['vol20'] * 100:.2f}%", delta_color="off")
+        c2.metric("ATR（14 日）", f"{rm['atr14']:.2f}" if rm["atr14"] is not None else "—",
+                  f"{rm['atr_pct'] * 100:.2f}% 股價" if rm["atr_pct"] is not None else None, delta_color="off")
+        c3.metric("近 60 日最大單日跌幅", f"{rm['worst_1d'] * 100:.1f}%")
+        c4.metric("近 60 日最大跳空", f"{rm['worst_gap'] * 100:.1f}%")
+        stop = risk.atr_stop(a["latest_close"], rm["atr14"], atr_multiple)
+        if stop is None:
+            st.caption("無法算出 ATR 停損。")
+        else:
+            pos = risk.position_size(capital, risk_pct / 100, max_weight_pct / 100, a["latest_close"], stop)
+            st.write(
+                f"依你的設定（本金 {capital:,.0f}、每筆最多虧 {risk_pct:g}%、單檔最多 {max_weight_pct:g}%）："
+                f"以收盤 {a['latest_close']:.2f} 進場、{atr_multiple:g}×ATR 停損 **{stop}**，"
+                f"建議買 **{pos['shares']:,} 股**（約 {pos['lots']} 張又 {pos['odd_shares']} 股），"
+                f"投入 {pos['position_value']:,.0f} 元（{pos['weight'] * 100:.1f}% 本金），"
+                f"觸及停損的預期虧損約 {pos['planned_loss']:,.0f} 元（受限於{pos['binding']}）。"
+            )
+        st.caption("停損價不保證成交；隔天跳空開低會虧得比預期多，可參考上面的最大跳空。波動只描述最近，不代表未來。")
+
     st.markdown("**📰 近期重大消息（合作 / 設廠擴產 / 訂單 / 外國大廠 / 外資）**")
     news = cached_news(code, name)
     if news["error"]:
@@ -330,6 +379,54 @@ def render_stock(code: str, name: str | None, mult: float, key_prefix: str) -> b
     return True
 
 
+def _num(value):
+    """DataFrame 裡的缺值（NaN/None）一律視為 None，不拿來當 0 計算。"""
+    return None if value is None or pd.isna(value) else float(value)
+
+
+def render_risk_panel(hits: pd.DataFrame, imap: dict, imap_messages: list[str]):
+    """達標股票的風險試算：產業集中度、ATR 停損、依風險預算算出的部位大小。"""
+    with st.expander("🛡️ 風險管理：部位大小與產業集中度", expanded=True):
+        for message in imap_messages:
+            st.warning(message)
+        conc = risk.concentration(list(hits["code"]), imap)
+        if conc["known"]:
+            st.markdown("**產業分布（達標股票）**")
+            st.dataframe(pd.DataFrame({"產業": list(conc["counts"]), "檔數": list(conc["counts"].values()),
+                                       "比例": [f"{conc['shares'][k] * 100:.0f}%" for k in conc["counts"]]}), hide_index=True)
+        if conc["unknown"]:
+            st.info(f"有 {conc['unknown']} 檔查不到產業，沒有算進上面的比例。")
+        if conc["warning"]:
+            st.warning(f"「{conc['top']}」佔達標股票的 {conc['top_share'] * 100:.0f}%，超過 {risk.MAX_INDUSTRY_SHARE * 100:.0f}%。"
+                       "同產業的股票常一起漲跌，集中持有時一次下跌會同時傷到多檔。")
+
+        rows, positions = [], []
+        for _, r in hits.iterrows():
+            close, atr = _num(r.get("close")), _num(r.get("atr14"))
+            stop = risk.atr_stop(close, atr, atr_multiple) if close else None
+            row = {"代號": r["code"], "名稱": r["name"], "收盤": close, "波動等級": r.get("risk_level", "資料不足"),
+                   "日波動%": _num(r.get("vol20")), "ATR停損": stop}
+            if stop is None:
+                row.update({"建議股數": "—", "約幾張": "—", "投入金額": "—", "佔本金": "—", "最大預期虧損": "—", "受限於": "資料不足，無法試算"})
+            else:
+                pos = risk.position_size(capital, risk_pct / 100, max_weight_pct / 100, close, stop)
+                positions.append(pos)
+                row.update({"建議股數": pos["shares"], "約幾張": f"{pos['lots']} 張又 {pos['odd_shares']} 股" if pos["odd_shares"] else f"{pos['lots']} 張",
+                            "投入金額": round(pos["position_value"]), "佔本金": f"{pos['weight'] * 100:.1f}%",
+                            "最大預期虧損": round(pos["planned_loss"]), "受限於": pos["binding"]})
+            rows.append(row)
+        st.markdown(f"**部位試算**（本金 {capital:,.0f}｜每筆最多虧 {risk_pct:g}%｜單檔最多 {max_weight_pct:g}%｜停損 = 收盤 − {atr_multiple:g}×ATR）")
+        st.dataframe(pd.DataFrame(rows), hide_index=True)
+        if positions:
+            total = risk.portfolio_summary(positions)
+            st.caption(f"全部依建議股數買進：投入約 {total['total_weight'] * 100:.0f}% 本金；"
+                       f"若全部同時觸及停損，預期虧損約 {total['total_planned_loss_pct'] * 100:.1f}% 本金（已含來回成本，不含跳空）。")
+            if total["over_capital"]:
+                st.error("合計投入超過 100% 本金，無法全部買進：請減少檔數或降低單檔上限。")
+        st.caption("最大預期虧損已把來回成本（約 0.78%）算進去。停損價不保證成交：隔天跳空開低會虧得更多，"
+                   "請參考表格「掃描結果」的近 60 日最大跳空。波動等級只描述最近 20 日，不代表未來。")
+
+
 def scan_table(df: pd.DataFrame) -> pd.DataFrame:
     return df.rename(
         columns={
@@ -345,6 +442,8 @@ def scan_table(df: pd.DataFrame) -> pd.DataFrame:
             "foreign_net": "外資買賣超(股)", "trust_net": "投信買賣超(股)",
             "dealer_net": "自營商買賣超(股)", "institutional_total_net": "法人合計(股)",
             "institutional_score": "法人分數",
+            "industry": "產業", "risk_level": "波動等級", "vol20": "日波動%(20日)",
+            "atr_pct": "ATR%", "worst_1d": "近60日最大單日跌幅%", "worst_gap": "近60日最大跳空%",
         }
     )
 
@@ -507,6 +606,8 @@ with tab_scan:
         if df_scan.empty:
             st.warning("沒有取得可用資料；請檢查資料來源、網路狀態或候選股票清單。")
         else:
+            imap, imap_messages = industry_map()
+            df_scan = df_scan.assign(industry=df_scan["code"].map(lambda c: imap.get(c, {}).get("industry", "未知")))
             hit = df_scan[df_scan["score"] >= min_score]
             st.caption(f"達標 {len(hit)} 檔｜結果依技術條件排序，非報酬保證")
             with st.expander("分數怎麼算？各項目有效嗎？"):
@@ -531,6 +632,8 @@ with tab_scan:
                 st.dataframe(scan_table(df_scan.head(10)), hide_index=True)
             else:
                 st.dataframe(scan_table(hit), hide_index=True)
+            if not hit.empty:
+                render_risk_panel(hit, imap, imap_messages)
             if st.session_state.get("scan_push"):
                 st.write("推播結果：" + "、".join(st.session_state["scan_push"]))
 

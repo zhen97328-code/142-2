@@ -19,7 +19,9 @@ from streamlit.testing.v1 import AppTest
 
 import core
 import forward_test
+import industry
 import institutional_history
+import risk
 
 APP = str(Path(__file__).resolve().parents[1] / "app.py")
 TODAY = datetime.now(core.TZ).strftime("%Y-%m-%d")
@@ -74,6 +76,9 @@ class AppSmokeTests(unittest.TestCase):
         patch.object(core, "DATA_DIR", self.tmp).start()
         self.addCleanup(patch.stopall)
         self.set_now(16, 0)
+        # 產業資料來自網路；測試用固定內容，免得測試碰到真實網路（慢且不穩）
+        self.industry_result = ({"2330": {"industry_code": "24", "industry": "半導體業"}}, [])
+        patch.object(industry, "fetch_industry_map", side_effect=lambda *a, **k: self.industry_result).start()
 
     @staticmethod
     def set_now(hour, minute):
@@ -545,6 +550,85 @@ class AppSmokeTests(unittest.TestCase):
         self.assertTrue(any("沒有可顯示的回測驗證資料" in i.value for i in at.info))
         baseline = self.run_app(extra_patches=[patch.object(core, "VALIDATION_SERIES_FILE", f"{self.tmp}/none.json")])
         self.assertEqual(len(at.get("plotly_chart")), len(baseline.get("plotly_chart")), "no chart from a bad file")
+
+    # ---- 風險管理 -------------------------------------------------------------
+    def scan_with_hits(self, extra=()):
+        def lower_bar(at):
+            next(sl for sl in at.slider if sl.label.startswith("最低分數")).set_value(1)
+        at = self.scan_once(lower_bar, extra=extra)
+        self.assertHealthy(at)
+        return at
+
+    def risk_table(self, at):
+        tables = [d.value for d in at.dataframe if "最大預期虧損" in list(d.value.columns)]
+        return tables[0] if tables else None
+
+    def test_scan_hits_get_a_risk_panel_with_industry_and_position_sizes(self):
+        at = self.scan_with_hits()
+        table = self.risk_table(at)
+        self.assertIsNotNone(table, "risk table is shown for hits")
+        row = table.iloc[0]
+        self.assertEqual(row["代號"], "2330")
+        self.assertIn(row["波動等級"], ("低", "中", "高"))
+        self.assertLessEqual(float(row["最大預期虧損"]), 1_000_000 * 0.01 + 1, "never above the 1% risk budget")
+        self.assertTrue(any("半導體業" in " ".join(map(str, d.value.get("產業", []))) for d in at.dataframe if "產業" in d.value.columns))
+        self.assertIn("停損價不保證成交", " ".join(c.value for c in at.caption))
+
+    def test_position_table_matches_the_risk_module(self):
+        at = self.scan_with_hits()
+        row = self.risk_table(at).iloc[0]
+        df, _ = prices(), None
+        m = risk.risk_metrics(df)
+        stop = risk.atr_stop(float(df["Close"].iloc[-1]), m["atr14"], 2.0)
+        expected = risk.position_size(1_000_000, 0.01, 0.20, round(float(df["Close"].iloc[-1]), 2), stop)
+        self.assertEqual(int(row["建議股數"]), expected["shares"])
+
+    def test_risk_settings_change_the_sizes(self):
+        at = self.scan_with_hits()
+        base = int(self.risk_table(at).iloc[0]["建議股數"])
+        self.number(at, "每筆最多虧本金的 %").set_value(0.5).run()
+        self.assertHealthy(at)
+        self.assertLess(int(self.risk_table(at).iloc[0]["建議股數"]), base)
+
+    def test_single_stock_page_shows_risk_box_and_sizing(self):
+        at = self.run_app(codes=("2330",), current=("2330", "台積電"))
+        self.assertHealthy(at)
+        text = " ".join(m.value for m in at.markdown)
+        self.assertIn("風險指標與部位試算", text)
+        self.assertIn("建議買", text)
+        labels = [m.label for m in at.metric]
+        self.assertIn("波動等級（近 20 日）", labels)
+
+    def test_single_stock_with_short_history_says_so_instead_of_inventing_numbers(self):
+        short = (prices(rows=20), "2330.TW")
+        at = self.run_app(codes=("2330",), current=("2330", "台積電"), history=short)
+        self.assertHealthy(at)
+        self.assertTrue(any("無法計算波動度" in i.value for i in at.info) or any("無法" in w.value for w in at.warning))
+
+    def test_atr_multiple_moves_the_stop_and_the_size(self):
+        at = self.scan_with_hits()
+        row_default = self.risk_table(at).iloc[0]
+        self.number(at, "ATR 停損倍數").set_value(4.0).run()
+        self.assertHealthy(at)
+        row_wide = self.risk_table(at).iloc[0]
+        self.assertLess(float(row_wide["ATR停損"]), float(row_default["ATR停損"]), "wider multiple = lower stop")
+        self.assertLessEqual(int(row_wide["建議股數"]), int(row_default["建議股數"]))
+
+    def test_industry_failure_is_visible_and_does_not_break_the_scan(self):
+        self.industry_result = ({}, ["上櫃產業資料取得失敗：ConnectionError", "沒有可用的快取，缺少的股票產業將顯示為「未知」"])
+        at = self.scan_with_hits()
+        self.assertTrue(any("產業資料取得失敗" in w.value for w in at.warning))
+        self.assertTrue(any("查不到產業" in i.value for i in at.info))
+        self.assertIsNotNone(self.risk_table(at), "sizing still works without industry data")
+
+    def test_risk_settings_are_saved_with_the_settings(self):
+        at = self.run_app(codes=("2330",), current=None)
+        self.number(at, "本金").set_value(2_000_000)
+        with patch.object(core, "save_settings") as save:
+            self.button(at, "💾 儲存設定（排程程式會讀取）").click().run()
+            saved = save.call_args[0][0]
+        self.assertEqual(saved["capital"], 2_000_000)
+        self.assertEqual(saved["risk_pct"], 1.0)
 
     # ---- 前向追蹤 -----------------------------------------------------------
     def forward_entries(self):

@@ -20,6 +20,7 @@ import yfinance as yf
 
 import institutional
 import remote_store
+import risk
 from market_calendar import get_known_market_closures, parse_twse_holiday_rows
 
 logger = logging.getLogger("stockapp")
@@ -42,6 +43,11 @@ DEFAULT_SETTINGS = {
     "min_price": 0.0,
     "max_price": 0.0,
     "min_avg_lots": 0,
+    # 風險管理（部位大小試算；不影響分數與推播）
+    "capital": 1_000_000,
+    "risk_pct": 1.0,        # 每筆最多虧本金的百分比
+    "max_weight_pct": 20.0,  # 單檔最多佔本金的百分比
+    "atr_multiple": 2.0,
 }
 MARKET_OPTIONS = ["全部", "上市", "上櫃"]
 VALIDATION_STATUS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "validation_status.json")
@@ -1061,6 +1067,7 @@ def score_stock(code: str, name: str, multiplier: float):
 
     score, reasons = technical_signal_score(a)
     breakdown = [(TECH_COMPONENT_SHORT[key], points) for key, points, _ in technical_signal_components(a)]
+    rm = risk.risk_metrics(df)
 
     institutional_score = 0
     institutional_status = inst.get("status", "資料不足")
@@ -1107,6 +1114,13 @@ def score_stock(code: str, name: str, multiplier: float):
         "reasons": "、".join(reasons) if reasons else "無明顯訊號",
         "score_breakdown": format_score_breakdown(breakdown, score),
         "breakout": a["breakout_price"], "stop": a["stop_breakout"],
+        # 風險指標（資料不足時為 None，不補 0）
+        "vol20": None if rm["vol20"] is None else round(rm["vol20"] * 100, 2),
+        "risk_level": risk.risk_level(rm["vol20"]),
+        "atr14": None if rm["atr14"] is None else round(rm["atr14"], 3),
+        "atr_pct": None if rm["atr_pct"] is None else round(rm["atr_pct"] * 100, 2),
+        "worst_1d": None if rm["worst_1d"] is None else round(rm["worst_1d"] * 100, 2),
+        "worst_gap": None if rm["worst_gap"] is None else round(rm["worst_gap"] * 100, 2),
     }
 
 
