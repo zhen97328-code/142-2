@@ -4,6 +4,9 @@ Unit tests of core.py cannot catch UI-level failures such as duplicate widget
 keys, which abort the whole script run and blank every tab after the failing one.
 Network access is replaced by fixtures.
 """
+import json
+import shutil
+import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
@@ -15,6 +18,7 @@ import streamlit as st
 from streamlit.testing.v1 import AppTest
 
 import core
+import forward_test
 import institutional_history
 
 APP = str(Path(__file__).resolve().parents[1] / "app.py")
@@ -64,6 +68,17 @@ class AppSmokeTests(unittest.TestCase):
         st.cache_data.clear()
         # cloud-sync state is module-global; keep one test's failure from leaking into the next
         core._REMOTE.update(state="unknown", error="", last_attempt=0.0, last_payload=None, config_error=False)
+        # 掃描會寫前向追蹤紀錄：用暫存資料夾，並固定「現在」為今天收盤後，避免測試依賴實際時間
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        patch.object(core, "DATA_DIR", self.tmp).start()
+        self.addCleanup(patch.stopall)
+        self.set_now(16, 0)
+
+    @staticmethod
+    def set_now(hour, minute):
+        day = pd.Timestamp(TODAY).to_pydatetime()
+        patch.object(forward_test, "now_taipei", return_value=day.replace(hour=hour, minute=minute)).start()
 
     def run_app(self, codes=("2330",), current=("2330", "股票2330"), before=None,
                 history=None, snapshot=None, extra_patches=(), history_fn=None):
@@ -474,6 +489,75 @@ class AppSmokeTests(unittest.TestCase):
         at = self.cloud_last_run(None, None, local_last={"time": "2026-12-14 10:00", "summary": "本機紀錄", "status": "ok"})
         self.assertIn("本機紀錄", " ".join(m.value for m in at.markdown) + " ".join(
             m.value for m in at.main.markdown if hasattr(m, "value")))
+
+
+    # ---- 前向追蹤 -----------------------------------------------------------
+    def forward_entries(self):
+        path = forward_test.log_path()
+        try:
+            with open(path, encoding="utf-8") as f:
+                return json.load(f)["entries"]
+        except FileNotFoundError:
+            return []
+
+    @staticmethod
+    def pool_box(at):
+        return next(s for s in at.selectbox if s.label == "掃描範圍")
+
+    def test_scan_after_close_is_recorded_for_forward_tracking(self):
+        at = self.scan_once(lambda a: self.pool_box(a).set_value("成交值前N名"))
+        self.assertHealthy(at)
+        self.assertIn("已記錄", " ".join(c.value for c in at.caption))
+        entries = self.forward_entries()
+        self.assertEqual([e["date"] for e in entries], [LAST_BAR])
+        self.assertIn("2330", entries[0]["scanned"])
+
+    def test_intraday_scan_is_not_recorded(self):
+        self.set_now(11, 0)
+        at = self.scan_once(lambda a: self.pool_box(a).set_value("成交值前N名"))
+        self.assertHealthy(at)
+        self.assertIn("盤中", " ".join(c.value for c in at.caption))
+        self.assertEqual(self.forward_entries(), [])
+
+    def test_favourites_scan_is_not_recorded(self):
+        at = self.scan_once(lambda a: self.pool_box(a).set_value("我的最愛"))
+        self.assertHealthy(at)
+        self.assertIn("我的最愛", " ".join(c.value for c in at.caption))
+        self.assertEqual(self.forward_entries(), [])
+
+    def test_second_scan_same_day_does_not_overwrite(self):
+        at = self.scan_once(lambda a: self.pool_box(a).set_value("成交值前N名"))
+        first = self.forward_entries()
+        self.button(at, "🚀 立即掃描").click().run()
+        self.assertHealthy(at)
+        self.assertIn("已經記錄過", " ".join(c.value for c in at.caption))
+        self.assertEqual(self.forward_entries(), first)
+
+    def test_unreadable_cloud_log_is_a_visible_warning(self):
+        at = self.run_app(extra_patches=[
+            patch.object(forward_test, "sync_log", return_value=({"entries": []}, "GitHub 回應 401：權杖無效"))])
+        self.assertHealthy(at)
+        self.assertTrue(any("前向追蹤紀錄失敗" in w.value and "401" in w.value for w in at.warning))
+
+    def test_empty_log_explains_how_it_fills(self):
+        at = self.run_app()
+        self.assertHealthy(at)
+        self.assertTrue(any("還沒有紀錄" in i.value for i in at.info))
+
+    def test_evaluate_button_shows_an_honest_reading(self):
+        log = {"entries": [{"date": d, "recorded_at": d, "min_score": 4, "scanned": {"2330": 5, "2317": 1}, "picks": ["2330"]}
+                           for d in ("2026-06-01", "2026-06-15", "2026-07-01")]}
+        forward_test._save_local(log)
+        idx = pd.bdate_range("2026-05-20", periods=120)
+        frame = pd.DataFrame({"Open": 100.0, "High": 101.0, "Low": 99.0, "Close": 100.0, "Volume": 1e6}, index=idx)
+        at = self.run_app(extra_patches=[
+            patch.object(forward_test, "load_prices", return_value={"2330": frame, "2317": frame})])
+        self.assertHealthy(at)
+        self.assertTrue(any("已記錄 **3**" in m.value for m in at.markdown))
+        self.button(at, "計算實際表現").click().run()
+        self.assertHealthy(at)
+        self.assertTrue(any("不下任何結論" in i.value for i in at.info))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,6 +9,7 @@ import streamlit as st
 from plotly.subplots import make_subplots
 
 import core
+import forward_test
 import institutional_history
 
 st.set_page_config(page_title="台股潛力股助手", page_icon="📈", layout="wide")
@@ -465,6 +466,14 @@ with tab_scan:
             st.session_state["scan_df"] = df_scan
             st.session_state["scan_time"] = datetime.now(core.TZ).strftime("%m/%d %H:%M")
             st.session_state["scan_push"] = None
+            st.session_state["forward_note"] = None
+            st.session_state["forward_log"] = None
+            if pool == "我的最愛":
+                st.session_state["forward_note"] = ("skipped", "前向追蹤只記錄「成交值排行」的掃描；我的最愛的範圍太小、不能代表整體。")
+            elif filter_errors or df_scan.empty:
+                st.session_state["forward_note"] = ("skipped", "沒有可記錄的掃描結果。")
+            else:
+                st.session_state["forward_note"] = forward_test.record_scan(df_scan, filters, min_score)
             if push_now and not df_scan.empty:
                 if filter_errors:
                     st.session_state["scan_push"] = ["篩選條件有誤，未推播：" + "；".join(filter_errors)]
@@ -524,6 +533,50 @@ with tab_scan:
                 st.dataframe(scan_table(hit), hide_index=True)
             if st.session_state.get("scan_push"):
                 st.write("推播結果：" + "、".join(st.session_state["scan_push"]))
+
+    note = st.session_state.get("forward_note")
+    if note:
+        status, message = note
+        (st.warning if status == "local_only" else st.caption)(f"前向追蹤：{message}")
+
+    with st.expander("📈 前向追蹤：推薦之後真的有賺嗎？"):
+        st.markdown(
+            "每次**收盤後**掃描「成交值排行」，系統會把當天的推薦與全部掃描股票的分數存起來（同一天只記第一次，之後不能改）。"
+            "等時間過去，再用**真實走勢**比較：推薦股 vs 同一天掃描的全部股票，扣掉手續費、證交稅與滑價。"
+            "這是最誠實的檢驗，因為推薦是事先留下的，沒有「事後挑」的空間。需要累積幾個月才有意義。"
+        )
+        cached = st.session_state.get("forward_log")
+        if cached is None or (datetime.now() - cached[0]).total_seconds() > 120:
+            cached = (datetime.now(), *forward_test.sync_log())  # 雲端讀取不要每次操作都做
+            st.session_state["forward_log"] = cached
+        _, flog, flog_error = cached
+        if flog_error:
+            st.warning(f"讀取雲端的前向追蹤紀錄失敗，以下只含本機紀錄：{flog_error}")
+        entries = flog.get("entries", [])
+        if not entries:
+            st.info("目前還沒有紀錄。收盤後（平日 13:40 之後）掃描「成交值前N名」就會自動記錄。")
+        else:
+            st.write(f"已記錄 **{len(entries)}** 個交易日（{entries[0]['date']} ～ {entries[-1]['date']}）。")
+            horizon = st.selectbox("持有幾個交易日", [5, 10, 20], index=1, key="forward_horizon")
+            if st.button("計算實際表現", key="forward_eval"):
+                codes = sorted({c for e in entries for c in e["scanned"]})
+                with st.spinner(f"抓取 {len(codes)} 檔的實際價格…"):
+                    prices = forward_test.load_prices(codes, forward_test.entry_start(flog))
+                st.session_state["forward_result"] = forward_test.evaluate(flog, lambda c: prices.get(c), horizon=horizon)
+            result = st.session_state.get("forward_result")
+            if result:
+                (st.success if result["enough"] else st.info)(forward_test.reading(result))
+                st.caption(
+                    f"持有 {result['horizon']} 個交易日｜已記錄 {result['recorded_days']} 天｜"
+                    f"可評估且互不重疊 {result['periods']} 期｜還沒滿期 {result['pending']} 天｜無法評估 {result['unusable']} 天"
+                )
+                if result["periods"]:
+                    table = result["table"].rename(columns={
+                        "date": "訊號日", "picks": "推薦股平均淨報酬", "baseline": "全部掃描平均淨報酬",
+                        "n_picks": "推薦檔數", "n_scanned": "掃描檔數"})
+                    for col in ("推薦股平均淨報酬", "全部掃描平均淨報酬"):
+                        table[col] = (table[col] * 100).round(2).astype(str) + "%"
+                    st.dataframe(table, hide_index=True)
 
 # ---------- 推播狀態 ----------
 with tab_push:
