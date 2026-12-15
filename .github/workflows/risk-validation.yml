@@ -1,0 +1,64 @@
+name: Risk management validation
+
+on:
+  push:
+    branches:
+      - improve-data-quality-phase1
+    paths:
+      - "scripts/validate_risk.py"
+      - "risk.py"
+      - "industry.py"
+      - ".github/workflows/risk-validation.yml"
+  workflow_dispatch:
+    inputs:
+      lookback_days:
+        description: "回溯天數（預設 1825 約 5 年）"
+        type: string
+        default: "1825"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: risk-validation
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: "pip"
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Run unit tests
+        run: python -m unittest discover -s tests
+      - name: Run risk validation
+        timeout-minutes: 60
+        env:
+          LONG_VALIDATION_LOOKBACK_DAYS: ${{ inputs.lookback_days || '1825' }}
+        run: python scripts/validate_risk.py
+      - name: Show report in the run summary
+        if: always()
+        run: |
+          if [ -f risk_validation_report.md ]; then
+            cat risk_validation_report.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No report was produced; see the failed step's log." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload outputs
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: risk-validation
+          path: |
+            risk_validation_report.md
+            risk_validation.json
+            risk_validation_observations.csv
+          if-no-files-found: warn
