@@ -1,4 +1,22 @@
 {
   "version": 1,
-  "entries": []
+  "entries": [
+    {
+      "version": 1,
+      "date": "2026-12-15",
+      "recorded_at": "2026-12-15T19:19:08+08:00",
+      "min_score": 4,
+      "filters": {
+        "market": "全部",
+        "min_price": 0.0,
+        "max_price": 0.0,
+        "min_avg_lots": 100
+      },
+      "scanned": {
+        "2327": 2,
+        "2330": -1
+      },
+      "picks": []
+    }
+  ]
 }
