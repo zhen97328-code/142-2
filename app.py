@@ -177,7 +177,7 @@ cfg = {
 # ------------------------------------------------------------
 # 圖表與單檔分析
 # ------------------------------------------------------------
-UP_COLOR, DOWN_COLOR = "#d92d20", "#12805c"  # 台股慣例：紅漲綠跌
+UP_COLOR, DOWN_COLOR = "#ff5a4f", "#2ecc8f"  # 台股慣例：紅漲綠跌
 
 
 def make_chart(a: dict, mult: float):
@@ -201,7 +201,7 @@ def make_chart(a: dict, mult: float):
         row=1, col=1,
     )
     fig.add_trace(
-        go.Scatter(x=d.index, y=d["MA20"], name="MA20", line=dict(color="#2563eb", width=1.6)),
+        go.Scatter(x=d.index, y=d["MA20"], name="MA20", line=dict(color="#5b9bff", width=1.6)),
         row=1, col=1,
     )
     if not recent.empty:
@@ -220,7 +220,7 @@ def make_chart(a: dict, mult: float):
         row=2, col=1,
     )
     fig.add_trace(
-        go.Scatter(x=d.index, y=d["Vol_MA20"] / 1000, name="均量 MA20", line=dict(color="#7c3aed", width=1.4)),
+        go.Scatter(x=d.index, y=d["Vol_MA20"] / 1000, name="均量 MA20", line=dict(color="#b794f6", width=1.4)),
         row=2, col=1,
     )
     # 關閉縮放與平移：兩軸鎖定範圍，手機上滑動也不會被圖表攔截
@@ -231,12 +231,12 @@ def make_chart(a: dict, mult: float):
         xaxis_rangeslider_visible=False,
         legend=dict(orientation="h", y=1.04),
         dragmode=False,
-        template="plotly_white",
+        template="plotly_dark",
         font=dict(size=13),
-        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="#fbfcfe",
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="#101a2e",
     )
-    fig.update_xaxes(gridcolor="#e9eef6")
-    fig.update_yaxes(gridcolor="#e9eef6")
+    fig.update_xaxes(gridcolor="#223152")
+    fig.update_yaxes(gridcolor="#223152")
     return fig
 
 
@@ -803,13 +803,13 @@ with tab_backtest:
             st.warning("驗證資料裡沒有可用的逐期報酬。")
         else:
             fig = go.Figure()
-            for name, color in (("S0 技術面", "#d62728"), ("全樣本平均", "#7f7f7f")):
+            for name, color in (("S0 技術面", "#ff5a4f"), ("全樣本平均", "#a0a8b8")):
                 fig.add_trace(go.Scatter(x=frame["date"], y=(1 + frame[name]).cumprod(), mode="lines", name=name,
                                          line=dict(color=color, width=2)))
             weak = frame["regime"].eq("弱勢")
             for i in frame.index[weak]:
                 x1 = frame["date"][i + 1] if i + 1 < len(frame) else frame["date"][i]
-                fig.add_vrect(x0=frame["date"][i], x1=x1, fillcolor="#1f77b4", opacity=0.12, line_width=0)
+                fig.add_vrect(x0=frame["date"][i], x1=x1, fillcolor="#5b9bff", opacity=0.22, line_width=0)
             fig.update_layout(title="累積淨值（起點 = 1；藍色底 = 加權指數低於 200 日均線的弱勢期）", height=380,
                               margin=dict(l=10, r=10, t=50, b=10), yaxis_title="累積淨值")
             st.plotly_chart(fig)

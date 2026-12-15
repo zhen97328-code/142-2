@@ -14,9 +14,9 @@ CSS = """
 
 /* 標題橫幅 */
 .hero {
-  background: linear-gradient(135deg, #14325c 0%, #1f4e8c 60%, #2d6bb5 100%);
+  background: linear-gradient(135deg, #0f2a52 0%, #1b4585 60%, #2a62ad 100%);
   color: #fff; border-radius: 14px; padding: 20px 26px; margin-bottom: 14px;
-  box-shadow: 0 4px 14px rgba(20, 50, 92, .18);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, .45);
 }
 .hero h1 { color: #fff; font-size: 1.7rem; font-weight: 700; margin: 0; padding: 0; letter-spacing: .5px; }
 .hero p { color: rgba(255,255,255,.82); margin: 6px 0 12px 0; font-size: .92rem; }
@@ -31,22 +31,22 @@ CSS = """
 
 /* 指標卡片 */
 [data-testid="stMetric"] {
-  background: #f7f9fd; border: 1px solid #e1e8f3; border-radius: 12px; padding: 12px 16px; min-height: 112px;
+  background: #16223a; border: 1px solid #27395c; border-radius: 12px; padding: 12px 16px; min-height: 112px;
 }
-[data-testid="stMetricLabel"] { color: #55627a; }
+[data-testid="stMetricLabel"] { color: #a3b3d0; }
 [data-testid="stMetricValue"] { font-size: 1.55rem; font-weight: 700; }
 
 /* 分頁 */
-.stTabs [data-baseweb="tab-list"] { gap: 6px; border-bottom: 1px solid #e1e8f3; }
+.stTabs [data-baseweb="tab-list"] { gap: 6px; border-bottom: 1px solid #27395c; }
 .stTabs [data-baseweb="tab"] { height: 46px; padding: 0 14px; font-weight: 600; }
-.stTabs [aria-selected="true"] { color: #1f4e8c; }
+.stTabs [aria-selected="true"] { color: #7db0ff; }
 
 /* 摺疊區、表格、按鈕 */
-[data-testid="stExpander"] { border-radius: 12px; border: 1px solid #e1e8f3; background: #fcfdff; }
-[data-testid="stDataFrame"] { border: 1px solid #e1e8f3; border-radius: 10px; overflow: hidden; }
+[data-testid="stExpander"] { border-radius: 12px; border: 1px solid #27395c; background: #121d33; }
+[data-testid="stDataFrame"] { border: 1px solid #27395c; border-radius: 10px; overflow: hidden; }
 .stButton > button[kind="primary"] { border-radius: 10px; font-weight: 700; padding: .55rem 1.4rem; }
 .stButton > button { border-radius: 10px; }
-[data-testid="stSidebar"] { background: #f3f6fb; }
+[data-testid="stSidebar"] { background: #101a2e; }
 [data-testid="stSidebar"] h2, [data-testid="stSidebar"] h3 { font-size: 1.05rem; }
 h2, h3 { letter-spacing: .3px; }
 </style>
