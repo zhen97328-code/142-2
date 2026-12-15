@@ -646,8 +646,12 @@ with tab_backtest:
                 st.markdown(f"- {line}")
         report = core.load_validation_report()
         if report:
-            with st.expander("完整驗證報告"):
+            with st.expander("完整驗證報告（5 年）"):
                 st.markdown(report)
+        report_2y = core.load_validation_report(core.VALIDATION_REPORT_2Y_FILE)
+        if report_2y:
+            with st.expander("較短的 2 年驗證報告（結論為「較差」，保留供對照）"):
+                st.markdown(report_2y)
     st.caption("這一頁是靜態結果，不會自己更新；新的驗證跑完後要把結果檔放進專案才會更新。")
 
 # ---------- 推播狀態 ----------

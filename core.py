@@ -47,6 +47,7 @@ MARKET_OPTIONS = ["全部", "上市", "上櫃"]
 VALIDATION_STATUS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "validation_status.json")
 VALIDATION_SERIES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "validation_series.json")
 VALIDATION_REPORT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "validation_report.md")
+VALIDATION_REPORT_2Y_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "validation_report_2y.md")
 
 # 常見股票備援對照表（API 無法連線時使用）
 FALLBACK_NAME_TO_CODE = {

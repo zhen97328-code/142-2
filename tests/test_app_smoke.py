@@ -518,6 +518,16 @@ class AppSmokeTests(unittest.TestCase):
         baseline = self.run_app(extra_patches=[patch.object(core, "VALIDATION_SERIES_FILE", f"{self.tmp}/none.json")])
         self.assertEqual(len(at.get("plotly_chart")), len(baseline.get("plotly_chart")) + 1, "the cumulative chart is drawn")
 
+    def test_committed_validation_files_render_in_the_real_app(self):
+        at = self.run_app()
+        self.assertHealthy(at)
+        series = core.load_validation_series()
+        self.assertIsNotNone(series, "committed validation_series.json must be valid")
+        self.assertTrue(any(series["verdict"] in w.value for w in at.warning + at.success))
+        labels = " ".join(e.label for e in at.expander)
+        self.assertIn("完整驗證報告", labels)
+        self.assertIn("2 年驗證報告", labels)
+
     def test_backtest_tab_without_data_says_so_instead_of_drawing_nothing(self):
         at = self.run_app(extra_patches=[patch.object(core, "VALIDATION_SERIES_FILE", f"{self.tmp}/missing.json")])
         self.assertHealthy(at)
