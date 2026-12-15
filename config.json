@@ -18,6 +18,6 @@
     "market": "全部",
     "min_price": 0.0,
     "max_price": 0.0,
-    "min_avg_lots": 0
+    "min_avg_lots": 100
   }
 }
