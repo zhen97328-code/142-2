@@ -77,5 +77,29 @@ class ComponentTests(unittest.TestCase):
             self.assertTrue(set(keys) <= set(core.TECH_COMPONENT_LABELS))
 
 
+class BreakdownFormatTests(unittest.TestCase):
+    def test_breakdown_lists_nonzero_items_and_the_total(self):
+        text = core.format_score_breakdown([("多頭排列", 2), ("乖離過大", -1), ("當日法人", 0)], 1)
+        self.assertEqual(text, "多頭排列 +2、乖離過大 -1 → 合計 1")
+
+    def test_empty_breakdown_is_explicit(self):
+        self.assertEqual(core.format_score_breakdown([], 0), "無得分項目 → 合計 0")
+
+    def test_every_component_key_has_a_short_label(self):
+        self.assertEqual(set(core.TECH_COMPONENT_SHORT), set(core.TECH_COMPONENT_LABELS))
+
+    def test_breakdown_numbers_match_the_technical_total_on_random_data(self):
+        import re
+        for seed in range(150):
+            a = core.compute_technical_analysis(random_frame(seed), vol_multiplier=2.0,
+                                                as_of=pd.Timestamp("2026-12-04"))
+            parts = [(core.TECH_COMPONENT_SHORT[k], p) for k, p, _ in core.technical_signal_components(a)]
+            total = core.technical_signal_score(a)[0]
+            text = core.format_score_breakdown(parts, total)
+            shown = [int(x) for x in re.findall(r"(?<=\s)([+-]\d+)(?=[、 →])", text)]
+            self.assertEqual(sum(shown), total, text)
+            self.assertTrue(text.endswith(f"合計 {total}"))
+
+
 if __name__ == "__main__":
     unittest.main()

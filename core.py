@@ -963,6 +963,24 @@ TECH_COMPONENT_LABELS = {
 }
 
 
+TECH_COMPONENT_SHORT = {
+    "trend_alignment": "多頭排列",
+    "today_volume_signal": "今日放量/量增收紅",
+    "recent_surge": "近一月放量",
+    "near_10d_high": "逼近10日高",
+    "overextension": "乖離過大",
+}
+
+
+def format_score_breakdown(parts: list[tuple[str, int]], total: int) -> str:
+    """把每個得分/扣分項目與分數列出來，最後附上合計，例如「多頭排列 +2、乖離過大 -1 → 合計 1」。
+
+    parts：[(項目名稱, 分數)]；分數為 0 的項目不列。合計必須等於各項相加（呼叫端負責，測試會檢查）。
+    """
+    shown = [f"{name} {points:+d}" for name, points in parts if points]
+    return ("、".join(shown) if shown else "無得分項目") + f" → 合計 {total}"
+
+
 def technical_signal_components(a: dict) -> list[tuple[str, int, str]]:
     """技術面分數的組成項目 [(key, 分數, 理由)]；只列出實際得分/扣分的項目（純函式）。
 
@@ -1030,6 +1048,7 @@ def score_stock(code: str, name: str, multiplier: float):
     chg = (close / float(d["Close"].iloc[-2]) - 1) * 100
 
     score, reasons = technical_signal_score(a)
+    breakdown = [(TECH_COMPONENT_SHORT[key], points) for key, points, _ in technical_signal_components(a)]
 
     institutional_score = 0
     institutional_status = inst.get("status", "資料不足")
@@ -1047,6 +1066,7 @@ def score_stock(code: str, name: str, multiplier: float):
         if inst_reason:
             reasons.append(inst_reason)
         score += institutional_score
+        breakdown.append(("當日法人", institutional_score))
     else:
         reasons.append("法人籌碼資料不足，未納入評分")
 
@@ -1073,6 +1093,7 @@ def score_stock(code: str, name: str, multiplier: float):
         "data_calendar_status": quality["calendar_status"],
         "data_warnings": "；".join(quality["warnings"]) if quality["warnings"] else "",
         "reasons": "、".join(reasons) if reasons else "無明顯訊號",
+        "score_breakdown": format_score_breakdown(breakdown, score),
         "breakout": a["breakout_price"], "stop": a["stop_breakout"],
     }
 

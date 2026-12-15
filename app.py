@@ -333,7 +333,7 @@ def scan_table(df: pd.DataFrame) -> pd.DataFrame:
     return df.rename(
         columns={
             "code": "代號", "name": "名稱", "date": "日期", "close": "收盤",
-            "chg": "漲跌%", "score": "分數", "vol_ratio": "量比",
+            "chg": "漲跌%", "score": "分數", "score_breakdown": "分數明細", "vol_ratio": "量比",
             "reasons": "訊號", "breakout": "突破參考", "stop": "停損參考",
             "market": "市場", "avg_volume": "20日均量(股)",
             "data_source": "資料來源", "data_status": "資料日期狀態",
@@ -500,6 +500,23 @@ with tab_scan:
         else:
             hit = df_scan[df_scan["score"] >= min_score]
             st.caption(f"達標 {len(hit)} 檔｜結果依技術條件排序，非報酬保證")
+            with st.expander("分數怎麼算？各項目有效嗎？"):
+                st.markdown(
+                    """
+總分 = 下列項目相加，表格的「分數明細」欄會列出每一檔實際拿到哪些項目：
+
+- **多頭排列 +2**：收盤價高於 20 日均線，且 5 日均線高於 20 日均線
+- **今日放量收紅 +3**（或 **量增收紅 +1**）：今天成交量明顯放大且收紅
+- **近一月放量收紅 +1~+2**：最近一個月出現放量收紅的次數（最多 +2）
+- **逼近 / 突破 10 日高 +1**：收盤價在前 10 日高點的 98% 以上
+- **乖離 20 日均線過大 −1**：收盤價高出 20 日均線超過 12%
+- **當日法人 +2 / +1 / −1**：三大法人當日合計買賣超相對 20 日均量的大小（資料日期必須和價格日期相同才計入）
+
+**這些項目有效嗎？** 歷史驗證的拆解結果顯示：沒有任何一項在前後兩段期間都一致有效，
+其中「乖離過大扣分」在其中一段反而是被扣分的股票表現較好。所以分數明細是為了讓你看懂分數怎麼來的，
+不代表每一項都有預測力。詳見上方「這個排名可信嗎？」。
+"""
+                )
             if hit.empty:
                 st.info("沒有股票達標，以下顯示分數最高的 10 檔")
                 st.dataframe(scan_table(df_scan.head(10)), hide_index=True)

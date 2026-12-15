@@ -364,6 +364,25 @@ class AppSmokeTests(unittest.TestCase):
         self.assertIsNotNone(status)
         self.assertTrue(any(status["headline"] in w.value for w in at.warning))
 
+    def test_scan_table_shows_a_score_breakdown_that_adds_up(self):
+        at = self.scan_once()
+        self.assertHealthy(at)
+        tables = [d.value for d in at.dataframe if "分數" in list(d.value.columns)]
+        self.assertTrue(tables)
+        frame = tables[0]
+        self.assertIn("分數明細", frame.columns)
+        for _, row in frame.iterrows():
+            text = str(row["分數明細"])
+            self.assertTrue(text.endswith(f"合計 {row['分數']}"), text)
+            import re
+            items = [int(x) for x in re.findall(r"\s([+-]\d+)(?=、| →)", text)]
+            self.assertEqual(sum(items), row["分數"], text)          # parts really add up to the total
+            self.assertIn("當日法人", text)                          # fixture has same-day institutional data
+
+    def test_score_explanation_is_available_on_the_scan_tab(self):
+        at = self.scan_once()
+        self.assertTrue(any("分數怎麼算" in e.label for e in at.expander))
+
     # ---- 雲端保存狀態 ---------------------------------------------------------
     def sync_texts(self, status):
         at = self.run_app(codes=("2330",), current=None,
