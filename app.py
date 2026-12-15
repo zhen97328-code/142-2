@@ -598,6 +598,19 @@ with tab_backtest:
         (st.success if verdict == "有證據支持" else st.warning)(
             f"技術面分數長期驗證結論：**{verdict}**。{series['why']}"
         )
+        plain = {
+            "證據不足": "白話：看不出這個評分比「隨便買一籃子」好，但資料也不足以證明它比較差。結果是「無法判斷」，不是「確定沒用」。目前不要把高分當成買進的理由。",
+            "較差": "白話：高分股票的表現明顯不如全部股票的平均，區間整個在 0 以下。",
+            "有證據支持": "白話：高分股票的表現優於全部股票的平均，而且多頭與弱勢期都是如此；但股票池仍有存活者偏差，請謹慎解讀。",
+        }.get(verdict, "")
+        diff = series["diff"]
+        if plain:
+            st.markdown(
+                f"{plain}\n\n"
+                f"實際數字：高分前段每期比全部平均 **{_pct(diff.get('mean'))}**，可信範圍（95% 區間）是 "
+                f"{_pct(diff.get('ci_low'))} ～ {_pct(diff.get('ci_high'))}。"
+                "區間如果跨過 0，就代表單看這些數字，分不出是真的差異還是運氣。"
+            )
         spec, sample = series["spec"], series["sample"]
         st.caption(
             f"驗證日期 {series['generated']}｜訊號日 {sample['signal_dates']} 個（{sample['first_date']} ～ {sample['last_date']}）｜"

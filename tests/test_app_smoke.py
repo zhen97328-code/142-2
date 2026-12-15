@@ -512,6 +512,8 @@ class AppSmokeTests(unittest.TestCase):
         self.assertTrue(any("較差" in w.value for w in at.warning))
         self.assertFalse(any("較差" in s.value for s in at.success))
         text = " ".join(m.value for m in at.markdown)
+        self.assertIn("白話：高分股票的表現明顯不如", text)
+        self.assertIn("實際數字", text)
         self.assertIn("整體", text)
         self.assertIn("弱勢", text)
         self.assertIn("區間", text)
@@ -526,6 +528,7 @@ class AppSmokeTests(unittest.TestCase):
         self.assertTrue(any(series["verdict"] in w.value for w in list(at.warning) + list(at.success)))
         labels = " ".join(e.label for e in at.expander)
         self.assertIn("完整驗證報告", labels)
+        self.assertIn("白話", " ".join(m.value for m in at.markdown))
         self.assertIn("2 年驗證報告", labels)
 
     def test_backtest_tab_without_data_says_so_instead_of_drawing_nothing(self):
