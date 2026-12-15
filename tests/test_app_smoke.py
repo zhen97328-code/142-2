@@ -590,6 +590,33 @@ class AppSmokeTests(unittest.TestCase):
         self.assertHealthy(at)
         self.assertLess(int(self.risk_table(at).iloc[0]["建議股數"]), base)
 
+    def test_risk_validation_numbers_come_from_the_committed_file(self):
+        at = self.scan_with_hits()
+        rv = core.load_risk_validation()
+        self.assertIsNotNone(rv, "committed risk_validation.json must be valid")
+        self.assertIn("這些風險指標有效嗎", " ".join(e.label for e in at.expander))
+        text = " ".join(m.value for m in at.markdown)
+        self.assertIn(f"{rv['q2']['share_within_limit'] * 100:.1f}%", text)
+        self.assertIn(f"{rv['q2']['stopped_share'] * 100:.0f}% 的交易會在 10 個交易日內碰到", text, "the unflattering stop-out rate is shown")
+
+    def test_failed_risk_validation_is_not_dressed_up_as_success(self):
+        rv = json.load(open(core.RISK_VALIDATION_FILE, encoding="utf-8"))
+        rv["q2"]["holds"] = False
+        rv["q1"]["works"] = False
+        path = f"{self.tmp}/rv.json"
+        json.dump(rv, open(path, "w", encoding="utf-8"), ensure_ascii=False)
+        at = self.scan_with_hits(extra=[patch.object(core, "RISK_VALIDATION_FILE", path)])
+        text = " ".join(m.value for m in at.markdown)
+        self.assertIn("ATR 停損大多守得住**（未達標）", text)
+        self.assertIn("波動等級有預測力**（未達標）", text)
+
+    def test_broken_risk_validation_file_shows_a_notice_instead_of_numbers(self):
+        path = f"{self.tmp}/rv_bad.json"
+        open(path, "w").write('{"q1": {}}')
+        at = self.scan_with_hits(extra=[patch.object(core, "RISK_VALIDATION_FILE", path)])
+        self.assertIn("尚無風險功能的歷史驗證資料", " ".join(c.value for c in at.caption))
+        self.assertNotIn("這些風險指標有效嗎", " ".join(e.label for e in at.expander))
+
     def test_single_stock_page_shows_risk_box_and_sizing(self):
         at = self.run_app(codes=("2330",), current=("2330", "台積電"))
         self.assertHealthy(at)

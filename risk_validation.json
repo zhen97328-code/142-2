@@ -1,0 +1,94 @@
+{
+ "version": 1,
+ "generated": "2026-12-15 12:40",
+ "sample": {
+  "generated": "2026-12-15 12:40",
+  "candidates_used": 403,
+  "candidates_requested": 403,
+  "n_signal_dates": 118,
+  "first_date": "2022-01-20",
+  "last_date": "2026-11-24"
+ },
+ "q1": {
+  "spearman": {
+   "fwd_vol": {
+    "n": 118,
+    "mean": 0.6036981544777662,
+    "ci_low": 0.5869421276538214,
+    "ci_high": 0.620795913267114,
+    "p_better": 1.0
+   },
+   "abs_mae": {
+    "n": 118,
+    "mean": 0.36045894364026076,
+    "ci_low": 0.3284652774985734,
+    "ci_high": 0.39230634537599524,
+    "p_better": 1.0
+   }
+  },
+  "levels": {
+   "低": {
+    "n": 2476,
+    "share": 0.21162393162393162,
+    "mean_fwd_vol": 0.01696021771512522,
+    "mean_abs_mae": 0.038504191212173036
+   },
+   "中": {
+    "n": 4691,
+    "share": 0.4009401709401709,
+    "mean_fwd_vol": 0.027989132101160816,
+    "mean_abs_mae": 0.06559881367210184
+   },
+   "高": {
+    "n": 4533,
+    "share": 0.38743589743589746,
+    "mean_fwd_vol": 0.04100740662049556,
+    "mean_abs_mae": 0.09352819196046852
+   }
+  },
+  "monotone": {
+   "mean_fwd_vol": true,
+   "mean_abs_mae": true
+  },
+  "balanced": true,
+  "works": true,
+  "dates": 118,
+  "n_obs": 11700,
+  "unlabelled": 0
+ },
+ "q2": {
+  "n_trades": 11700,
+  "n_with_stop": 11700,
+  "gap_at_entry": 85,
+  "gap_at_entry_share": 0.007264957264957265,
+  "n_stopped": 3405,
+  "stopped_share": 0.2931554024967714,
+  "r_median": 1.0305410293927884,
+  "r_mean": 1.0335924388646522,
+  "r_p90": 1.2524815158445495,
+  "r_max": 2.3034490312320517,
+  "share_within_limit": 0.9794419970631424,
+  "holds": true
+ },
+ "q3": {
+  "available": true,
+  "periods": 118,
+  "stocks": 236,
+  "same_pairs": 2555,
+  "cross_pairs": 25175,
+  "same_mean": 0.3388064111554769,
+  "cross_mean": 0.2055987060422441,
+  "diff": 0.1332077051132328,
+  "ci_low": 0.1138747717960465,
+  "ci_high": 0.156354441971454,
+  "holds": true,
+  "note": "上櫃產業資料取得失敗：ConnectionError；沒有可用的快取，缺少的股票產業將顯示為「未知」"
+ },
+ "thresholds": {
+  "low_below": 0.02,
+  "high_from": 0.035,
+  "atr_multiple": 2.0,
+  "stop_ok_multiple": 1.5,
+  "stop_ok_share": 0.9
+ }
+}

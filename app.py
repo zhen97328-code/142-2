@@ -384,6 +384,39 @@ def _num(value):
     return None if value is None or pd.isna(value) else float(value)
 
 
+def render_risk_validation():
+    """把風險功能的歷史驗證結果（真實資料、事先訂好規則）列出來，包含不好的那一面。"""
+    rv = core.load_risk_validation()
+    if rv is None:
+        st.caption("尚無風險功能的歷史驗證資料。")
+        return
+    q1, q2, q3, sample = rv["q1"], rv["q2"], rv["q3"], rv["sample"]
+    with st.expander("這些風險指標有效嗎？歷史驗證結果"):
+        st.caption(f"驗證日期 {rv['generated']}｜{sample['first_date']} ～ {sample['last_date']}｜{sample['n_signal_dates']} 個訊號日｜"
+                   "每個訊號日取當時成交值前 100 名｜驗證規則事先固定")
+        sp = q1["spearman"]
+        lv = q1["levels"]
+        st.markdown(
+            f"- **波動等級有預測力**（{'達標' if q1['works'] else '未達標'}）：過去 20 日波動高的股票，之後 10 日的實際波動與最大不利變動也較大"
+            f"（排序相關 {sp['fwd_vol']['mean']:.2f}，95% 區間 {sp['fwd_vol']['ci_low']:.2f}～{sp['fwd_vol']['ci_high']:.2f}）。"
+            f"低／中／高三級之後 10 日的平均最大不利變動分別是 {lv['低']['mean_abs_mae']*100:.1f}%／{lv['中']['mean_abs_mae']*100:.1f}%／{lv['高']['mean_abs_mae']*100:.1f}%。"
+        )
+        st.markdown(
+            f"- **ATR 停損大多守得住**（{'達標' if q2['holds'] else '未達標'}）：停損成交時，{q2['share_within_limit'] * 100:.1f}% 的虧損在預期的 1.5 倍以內"
+            f"（中位數 {q2['r_median']:.2f} 倍、最大 {q2['r_max']:.2f} 倍）；隔天一開盤就跌破停損價的有 {q2['gap_at_entry_share'] * 100:.2f}%。"
+            f"**但 {q2['stopped_share'] * 100:.0f}% 的交易會在 10 個交易日內碰到 2×ATR 的停損**，也就是常常被洗出場；想少被洗掉可以調大倍數（但單筆虧損上限也會變大，建議股數會變少）。"
+        )
+        if q3.get("available"):
+            st.markdown(
+                f"- **同產業確實比較會一起漲跌**（{'成立' if q3['holds'] else '不成立'}）：10 日報酬的平均相關，同產業 {q3['same_mean']:.2f}、不同產業 {q3['cross_mean']:.2f}"
+                f"（差 {q3['diff']:.2f}，95% 區間 {q3['ci_low']:.2f}～{q3['ci_high']:.2f}）。所以「同產業佔太多」的提醒有依據；不同產業之間仍有 {q3['cross_mean']:.2f} 的相關，分散不等於不會一起跌。"
+            )
+        else:
+            st.markdown(f"- 同產業同步性：無法驗證（{q3.get('reason', '')}）。")
+        st.caption("限制：股票池是今天成交值前段班（有存活者偏差，已下市的不在其中，真實的跳空可能更極端）；"
+                   "沒有模擬跌停鎖死時賣不掉的情況；這些指標描述過去，不保證未來。")
+
+
 def render_risk_panel(hits: pd.DataFrame, imap: dict, imap_messages: list[str]):
     """達標股票的風險試算：產業集中度、ATR 停損、依風險預算算出的部位大小。"""
     with st.expander("🛡️ 風險管理：部位大小與產業集中度", expanded=True):
@@ -425,6 +458,7 @@ def render_risk_panel(hits: pd.DataFrame, imap: dict, imap_messages: list[str]):
                 st.error("合計投入超過 100% 本金，無法全部買進：請減少檔數或降低單檔上限。")
         st.caption("最大預期虧損已把來回成本（約 0.78%）算進去。停損價不保證成交：隔天跳空開低會虧得更多，"
                    "請參考表格「掃描結果」的近 60 日最大跳空。波動等級只描述最近 20 日，不代表未來。")
+        render_risk_validation()
 
 
 def scan_table(df: pd.DataFrame) -> pd.DataFrame:

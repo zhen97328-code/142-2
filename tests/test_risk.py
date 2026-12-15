@@ -286,5 +286,34 @@ class IndustryTests(unittest.TestCase):
         self.assertEqual(len([e for e in errors if "取得失敗" in e]), 2)
 
 
+class RiskValidationLoaderTests(unittest.TestCase):
+    def good(self):
+        return json.load(open(core.RISK_VALIDATION_FILE, encoding="utf-8"))
+
+    def load(self, data):
+        with tempfile.TemporaryDirectory() as d:
+            path = d + "/rv.json"
+            json.dump(data, open(path, "w", encoding="utf-8"), ensure_ascii=False)
+            return core.load_risk_validation(path)
+
+    def test_committed_file_loads(self):
+        self.assertIsNotNone(self.load(self.good()))
+
+    def test_a_missing_number_is_rejected_not_shown_as_zero(self):
+        for mutate in (lambda d: d["q2"].__setitem__("share_within_limit", None),
+                       lambda d: d["q1"]["spearman"]["fwd_vol"].__setitem__("mean", None),
+                       lambda d: d["q2"].pop("r_max"),
+                       lambda d: d.__setitem__("q3", {"reason": "x"}),
+                       lambda d: d.__setitem__("q3", None)):
+            data = self.good()
+            mutate(data)
+            with self.subTest():
+                self.assertIsNone(self.load(data))
+
+    def test_non_dict_and_missing_file(self):
+        self.assertIsNone(self.load([1, 2]))
+        self.assertIsNone(core.load_risk_validation("/nonexistent/rv.json"))
+
+
 if __name__ == "__main__":
     unittest.main()

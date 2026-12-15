@@ -53,6 +53,7 @@ MARKET_OPTIONS = ["全部", "上市", "上櫃"]
 VALIDATION_STATUS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "validation_status.json")
 VALIDATION_SERIES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "validation_series.json")
 VALIDATION_REPORT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "validation_report.md")
+RISK_VALIDATION_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "risk_validation.json")
 VALIDATION_REPORT_2Y_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "validation_report_2y.md")
 
 # 常見股票備援對照表（API 無法連線時使用）
@@ -1151,6 +1152,20 @@ def load_validation_series(path: str | None = None) -> dict | None:
         for key in ("verdict", "why", "spec", "sample", "summaries", "diff", "by_regime", "by_year", "generated"):
             if key not in data:
                 return None
+    except (KeyError, TypeError):
+        return None
+    return data
+
+
+def load_risk_validation(path: str | None = None) -> dict | None:
+    """讀取風險管理功能的歷史驗證結果；缺漏或格式不符回傳 None（畫面就不顯示驗證數字，而不是顯示壞資料）。"""
+    data = _read_json(path or RISK_VALIDATION_FILE)
+    try:
+        q1, q2, q3 = data["q1"], data["q2"], data["q3"]
+        needed = (q1["spearman"]["fwd_vol"]["mean"], q1["spearman"]["abs_mae"]["mean"], q1["works"], q1["levels"]["高"]["mean_abs_mae"],
+                  q2["share_within_limit"], q2["stopped_share"], q2["r_max"], q2["holds"], data["generated"], data["sample"]["first_date"])
+        if any(x is None for x in needed) or not isinstance(q3, dict) or "available" not in q3:
+            return None
     except (KeyError, TypeError):
         return None
     return data
