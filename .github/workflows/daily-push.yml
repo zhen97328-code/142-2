@@ -1,11 +1,14 @@
 name: Daily push
 
-# 每個交易日台灣時間 16:30（UTC 08:30）掃描並推播盤後總結。
-# 注意：GitHub 只會依「預設分支」上的這個檔案觸發排程，所以此檔必須存在於 main；
+# 每個交易日台灣時間 16:30（UTC 08:30）掃描並推播盤後總結 —— 目前【沒有啟用】排程。
+# 還沒選定推播管道、也沒設定 Secrets，啟用只會每天失敗。要啟用時：
+#   1. 在 GitHub Actions Secrets 設好 TELEGRAM_TOKEN + TELEGRAM_CHAT_ID（或 LINE／Discord 對應密鑰）
+#   2. 把下面 on: 區塊最前面加回這兩行（排程只會依預設分支 main 上的檔案觸發）：
+#        schedule:
+#          - cron: "30 8 * * 1-5"
+#   3. 先用手動執行（workflow_dispatch，dry_run=false）真實推一次確認收得到。
 # 實際執行的程式碼取自下面 ref 指定的分支（預設開發分支，可用 repository variable APP_REF 改掉）。
 on:
-  schedule:
-    - cron: "30 8 * * 1-5"
   push:            # 開發分支上改到相關程式時，用真實資料乾跑一次（不推播、不寫回紀錄）
     branches:
       - improve-data-quality-phase1

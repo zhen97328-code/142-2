@@ -91,7 +91,7 @@ Streamlit Cloud 重啟後本機檔案會消失。設定下面兩項後，最愛�
 
 ## 自動推播現況
 
-**目前沒有啟用。** 程式（`cloud_job.py`、`.github/workflows/daily-push.yml`）在開發分支，但 GitHub 的排程只會執行預設分支（main）上的 workflow，且還沒有選定推播管道。需要時請在本機執行 `python notify_job.py --loop`。
+**目前沒有啟用。** 程式（`cloud_job.py`、`.github/workflows/daily-push.yml`）已備妥，但 workflow 裡的排程（cron）已先拿掉，避免還沒設定推播管道就每天失敗；啟用步驟寫在該檔案開頭的註解。需要時請在本機執行 `python notify_job.py --loop`。
 
 ## 分支與合併計畫
 
@@ -103,5 +103,5 @@ Streamlit Cloud 重啟後本機檔案會消失。設定下面兩項後，最愛�
 
 1. 開一個 Pull Request（`improve-data-quality-phase1` → `main`），先看 diff 與 Actions 的 `tests` 結果。
 2. 確認 Streamlit 以該分支部署時各分頁正常、最愛與設定能跨重啟保留。
-3. 合併後把 Streamlit 的部署分支改回 `main`；若要啟用自動推播，再把 `daily-push.yml` 一併合入並設定 Actions Secrets。
+3. 合併後把 Streamlit 的部署分支改回 `main`；若要啟用自動推播，依 `daily-push.yml` 開頭註解加回排程並設定 Actions Secrets。
 4. 合併前建議先備份 main（建立一個 tag 或備份分支）。
