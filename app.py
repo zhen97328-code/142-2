@@ -621,7 +621,7 @@ with tab_backtest:
                 fig.add_vrect(x0=frame["date"][i], x1=x1, fillcolor="#1f77b4", opacity=0.12, line_width=0)
             fig.update_layout(title="累積淨值（起點 = 1；藍色底 = 加權指數低於 200 日均線的弱勢期）", height=380,
                               margin=dict(l=10, r=10, t=50, b=10), yaxis_title="累積淨值")
-            st.plotly_chart(fig, use_container_width=True)
+            st.plotly_chart(fig)
 
         rows = [{"策略": n, "期數": sm.get("periods"), "每期平均淨報酬": _pct(sm.get("mean")), "中位數": _pct(sm.get("median")),
                  "勝率": _pct(sm.get("win_rate"), 0), "累積": _pct(sm.get("cumulative")), "最大回撤": _pct(sm.get("max_drawdown"))}

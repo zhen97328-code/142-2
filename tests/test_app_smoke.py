@@ -523,7 +523,7 @@ class AppSmokeTests(unittest.TestCase):
         self.assertHealthy(at)
         series = core.load_validation_series()
         self.assertIsNotNone(series, "committed validation_series.json must be valid")
-        self.assertTrue(any(series["verdict"] in w.value for w in at.warning + at.success))
+        self.assertTrue(any(series["verdict"] in w.value for w in list(at.warning) + list(at.success)))
         labels = " ".join(e.label for e in at.expander)
         self.assertIn("完整驗證報告", labels)
         self.assertIn("2 年驗證報告", labels)
