@@ -139,7 +139,12 @@ def render_live_quote(code: str, key_prefix: str) -> None:
                 delta_color="inverse",
             )
             stamp, lag = quote["quote_time"], quote["lag_seconds"]
-            when = f"{stamp:%Y-%m-%d %H:%M:%S}（落後約 {lag} 秒）" if stamp else "時間不明"
+            if stamp is None:
+                when = "時間不明"
+            elif quote["is_today"] and (stamp.hour, stamp.minute) >= (13, 30):
+                when = f"{stamp:%Y-%m-%d %H:%M:%S}（已收盤，這是今日最後成交價）"
+            else:
+                when = f"{stamp:%Y-%m-%d %H:%M:%S}（落後約 {lag} 秒）"
             left.caption(
                 f"報價時間：{when}｜來源：證交所 MIS（非官方介面，約 1～2 分鐘更新一次）｜"
                 "僅供參考，選股分數與回測仍只用收盤資料"

@@ -175,6 +175,15 @@ class AppSmokeTests(unittest.TestCase):
         self.assertIn("落後約 165 秒", text)
         self.assertIn("僅供參考", text)
 
+    def test_quote_after_the_close_says_closed_instead_of_a_huge_lag(self):
+        closed = lambda code: {**QUOTE_OK, "price_kind": "成交價", "lag_seconds": 4553,
+                               "quote_time": datetime(2026, 12, 16, 13, 30, 0, tzinfo=realtime_quote.TZ)}
+        at = self.run_app(codes=(), current=("2330", "台積電"), quote_fn=closed)
+        self.assertHealthy(at)
+        text = self.quote_text(at)
+        self.assertIn("已收盤", text)
+        self.assertNotIn("4553", text)
+
     def test_quote_failure_falls_back_to_close_without_breaking_the_page(self):
         failed = lambda code: {"status": "失敗", "warnings": ["證交所回應 HTTP 503"]}
         at = self.run_app(codes=(), current=("2330", "台積電"), quote_fn=failed)
