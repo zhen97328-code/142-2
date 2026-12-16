@@ -21,6 +21,7 @@ import core
 import forward_test
 import industry
 import institutional_history
+import realtime_quote
 import risk
 
 TEST_TOKEN = "T" * 22
@@ -53,6 +54,14 @@ NEWS = {
     "foreign": [], "others": [],
 }
 LAST_BAR = prices().index[-1].strftime("%Y-%m-%d")
+QUOTE_OK = {
+    "status": "合格", "code": "2330", "name": "台積電", "market": "tse",
+    "price": 1985.0, "price_kind": "最近一筆成交價", "prev_close": 2000.0,
+    "change": -15.0, "change_pct": -0.75, "open": 1980.0, "high": 2000.0, "low": 1960.0,
+    "volume_lots": 15621.0, "quote_time": datetime(2026, 12, 16, 10, 39, 20, tzinfo=realtime_quote.TZ),
+    "lag_seconds": 165, "is_today": True, "warnings": [],
+}
+
 INSTITUTIONAL_OK = {
     "status": "合格", "date": LAST_BAR, "market": "上市", "source": "TWSE T86",
     "foreign_net": 100, "trust_net": 20, "dealer_net": 30, "total_net": 150, "warnings": [],
@@ -93,13 +102,14 @@ class AppSmokeTests(unittest.TestCase):
         patch.object(forward_test, "now_taipei", return_value=day.replace(hour=hour, minute=minute)).start()
 
     def run_app(self, codes=("2330",), current=("2330", "股票2330"), before=None,
-                history=None, snapshot=None, extra_patches=(), history_fn=None, with_user=True, token=None, real_state=False):
+                history=None, snapshot=None, extra_patches=(), history_fn=None, with_user=True, token=None, real_state=False, quote_fn=None):
         patches = [
             *([] if real_state else [patch.object(core, "load_state", side_effect=fake_state(codes))]),
             (patch.object(core, "fetch_tw_stock_df", side_effect=history_fn) if history_fn else
              patch.object(core, "fetch_tw_stock_df",
                           return_value=history if history is not None else (prices(), "2330.TW"))),
             patch.object(core, "fetch_and_summarize_news", return_value=NEWS),
+            patch.object(realtime_quote, "fetch_quote", side_effect=quote_fn or (lambda code: dict(QUOTE_OK))),
             patch.object(core.institutional, "fetch_institutional_snapshot",
                          return_value=snapshot or INSTITUTIONAL_OK),
             patch.object(institutional_history, "fetch_institutional_trend", return_value=TREND_OK),
@@ -150,6 +160,58 @@ class AppSmokeTests(unittest.TestCase):
         at = self.run_app(codes=(), current=None)
         self.assertHealthy(at)
         self.assertEqual(len(at.tabs), 5)
+
+    # ---- 最新成交價（延遲報價） ---------------------------------------------
+    def quote_text(self, at):
+        return " ".join([m.value for m in at.markdown] + [c.value for c in at.caption]
+                        + [m.label + " " + str(m.value) for m in at.metric])
+
+    def test_live_quote_is_shown_and_labelled_as_delayed(self):
+        at = self.run_app(codes=(), current=("2330", "台積電"))
+        self.assertHealthy(at)
+        text = self.quote_text(at)
+        self.assertIn("最新成交價（延遲報價）", text)
+        self.assertIn("1985.00", text)
+        self.assertIn("落後約 165 秒", text)
+        self.assertIn("僅供參考", text)
+
+    def test_quote_failure_falls_back_to_close_without_breaking_the_page(self):
+        failed = lambda code: {"status": "失敗", "warnings": ["證交所回應 HTTP 503"]}
+        at = self.run_app(codes=(), current=("2330", "台積電"), quote_fn=failed)
+        self.assertHealthy(at)
+        text = self.quote_text(at)
+        self.assertIn("暫時無法取得", text)
+        self.assertIn("HTTP 503", text)
+        self.assertIn("最新收盤", text)  # 收盤資料仍然正常顯示
+
+    def test_quote_without_trade_says_so_instead_of_inventing_a_price(self):
+        none_yet = lambda code: {"status": "無成交", "prev_close": 2000.0, "warnings": ["目前沒有成交價"]}
+        at = self.run_app(codes=(), current=("2330", "台積電"), quote_fn=none_yet)
+        self.assertHealthy(at)
+        self.assertIn("尚無成交價", self.quote_text(at))
+
+    def test_quote_never_changes_the_score_or_scan_inputs(self):
+        calls = []
+        def spy(code):
+            calls.append(code)
+            return dict(QUOTE_OK)
+        at = self.run_app(codes=("2330",), current=("2330", "台積電"), quote_fn=spy)
+        self.assertHealthy(at)
+        self.assertTrue(calls)
+        self.assertEqual(set(calls), {"2330"})  # 只在個股頁、只查被顯示的那一檔
+
+    def test_refresh_button_requeries_the_quote(self):
+        n = []
+        def counting(code):
+            n.append(1)
+            return {**QUOTE_OK, "price": 1985.0 + len(n)}
+        at = self.run_app(codes=(), current=("2330", "台積電"), quote_fn=counting)
+        first = len(n)
+        button = [b for b in at.button if "重新整理報價" in b.label]
+        self.assertEqual(len(button), 1)
+        button[0].click().run()
+        self.assertHealthy(at)
+        self.assertGreater(len(n), first)
 
     # ---- every other interaction ------------------------------------------
     @staticmethod

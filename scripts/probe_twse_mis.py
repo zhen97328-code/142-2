@@ -18,7 +18,8 @@ BASE = "https://mis.twse.com.tw/stock"
 API = f"{BASE}/api/getStockInfo.jsp"
 HEADERS = {"User-Agent": "Mozilla/5.0 (stock-quant-check)", "Referer": f"{BASE}/index.jsp"}
 CHANNELS = sys.argv[1:] or ["tse_2330.tw", "tse_2059.tw", "otc_6488.tw", "tse_9999x.tw"]
-SAMPLES, GAP = 40, 3
+import os  # noqa: E402
+SAMPLES, GAP = int(os.environ.get("PROBE_SAMPLES", "40")), 3
 
 
 def main() -> int:

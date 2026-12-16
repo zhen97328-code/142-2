@@ -1,0 +1,29 @@
+"""Probe: run the app's real realtime_quote.fetch_quote against the live TWSE MIS service.
+
+Integration check only; read-only. Prints the parsed result for a listed stock, an OTC stock,
+an unknown code and a malformed code, so we can see the same thing the app would show.
+"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import realtime_quote as rq  # noqa: E402
+
+CODES = sys.argv[1:] or ["2330", "2059", "6488", "9999", "2330|x"]
+
+
+def main() -> int:
+    good = 0
+    for code in CODES:
+        q = rq.fetch_quote(code)
+        shown = {k: (str(v) if k == "quote_time" else v) for k, v in q.items()}
+        print(f"{code!r}: {shown}")
+        good += q["status"] == "合格"
+    print(f"\nRESULT: {good}/{len(CODES)} returned a valid price (9999 and 2330|x are expected to fail)")
+    return 0 if good >= 2 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
