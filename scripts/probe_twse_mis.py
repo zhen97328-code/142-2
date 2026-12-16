@@ -18,7 +18,7 @@ BASE = "https://mis.twse.com.tw/stock"
 API = f"{BASE}/api/getStockInfo.jsp"
 HEADERS = {"User-Agent": "Mozilla/5.0 (stock-quant-check)", "Referer": f"{BASE}/index.jsp"}
 CHANNELS = sys.argv[1:] or ["tse_2330.tw", "tse_2059.tw", "otc_6488.tw", "tse_9999x.tw"]
-SAMPLES, GAP = 60, 3
+SAMPLES, GAP = 40, 3
 
 
 def main() -> int:
@@ -34,7 +34,7 @@ def main() -> int:
         now = datetime.now(TZ)
         try:
             resp = s.get(API, params={"ex_ch": "|".join(CHANNELS), "json": "1", "delay": "0",
-                                      "_": int(time.time() * 1000)}, timeout=20)
+                                      "_": int(time.time() * 1000)}, timeout=10)
             print(f"\n[{i}] runner time {now:%Y-%m-%d %H:%M:%S} +08  HTTP {resp.status_code}")
             payload = resp.json()
         except Exception as exc:  # noqa: BLE001
