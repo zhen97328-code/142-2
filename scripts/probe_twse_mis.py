@@ -25,11 +25,10 @@ def main() -> int:
     s = requests.Session()
     s.headers.update(HEADERS)
     try:
-        r = s.get(f"{BASE}/index.jsp", timeout=20)
+        r = s.get(f"{BASE}/index.jsp", timeout=8)
         print(f"session page: HTTP {r.status_code}, cookies={list(s.cookies.keys())}")
     except Exception as exc:  # noqa: BLE001
-        print(f"FAILED session page: {type(exc).__name__}: {exc}")
-        return 1
+        print(f"session page failed (not required): {type(exc).__name__}: {exc}")
     ok_any = False
     for i in range(SAMPLES):
         now = datetime.now(TZ)

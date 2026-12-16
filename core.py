@@ -612,6 +612,9 @@ def compute_technical_analysis(df: pd.DataFrame, vol_multiplier: float = 2.0, re
     reference = pd.Timestamp(as_of) if as_of is not None else pd.Timestamp(datetime.now(TZ).replace(tzinfo=None))
     if reference.tzinfo is not None:
         reference = reference.tz_localize(None)
+    # 視窗以「日期」計算：回測傳入的是訊號日 00:00，即時若帶著時分秒，
+    # 剛好 N 天前的那一天會被即時排除、回測卻納入，兩邊就不是同一套規則。
+    reference = reference.normalize()
     cutoff = reference - timedelta(days=recent_days)
     if data.index.tz is not None:
         cutoff = cutoff.tz_localize(data.index.tz)
