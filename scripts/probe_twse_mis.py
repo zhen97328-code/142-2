@@ -18,7 +18,7 @@ BASE = "https://mis.twse.com.tw/stock"
 API = f"{BASE}/api/getStockInfo.jsp"
 HEADERS = {"User-Agent": "Mozilla/5.0 (stock-quant-check)", "Referer": f"{BASE}/index.jsp"}
 CHANNELS = sys.argv[1:] or ["tse_2330.tw", "tse_2059.tw", "otc_6488.tw", "tse_9999x.tw"]
-SAMPLES, GAP = 4, 15
+SAMPLES, GAP = 6, 10
 
 
 def main() -> int:
@@ -53,6 +53,8 @@ def main() -> int:
                   f"o={row.get('o')} h={row.get('h')} l={row.get('l')} v={row.get('v')} "
                   f"d={row.get('d')} t={row.get('t')}{lag}")
             ok_any = ok_any or bool(row.get("c"))
+            if i == 0 and row.get("c") == "2330":
+                print("    RAW 2330:", {k: row[k] for k in sorted(row)})
         if i < SAMPLES - 1:
             time.sleep(GAP)
     print("\nRESULT:", "got quote rows" if ok_any else "NO quote rows")
