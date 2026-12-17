@@ -1,0 +1,23 @@
+{
+  "watchlist": [
+    {
+      "code": "2330",
+      "name": "台積電"
+    }
+  ],
+  "settings": {
+    "interval": 30,
+    "pool": "最愛 + 成交值前N名",
+    "top_n": 50,
+    "min_score": 4,
+    "multiplier": 2.0,
+    "market": "全部",
+    "min_price": 0.0,
+    "max_price": 0.0,
+    "min_avg_lots": 0,
+    "capital": 1000000,
+    "risk_pct": 1.0,
+    "max_weight_pct": 20.0,
+    "atr_multiple": 2.0
+  }
+}
