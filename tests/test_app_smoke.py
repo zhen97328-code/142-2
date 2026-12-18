@@ -843,6 +843,13 @@ class PerUserTests(unittest.TestCase):
         self.assertIsNotNone(core.user_id_from_token(key))
         self.assertIn("加入書籤", self.sidebar_text(at))
 
+    def test_new_visitor_also_sees_the_bookmark_notice_in_the_main_area(self):
+        """手機的側邊欄預設收起來，所以提醒不能只放在側邊欄。"""
+        at = self.run_app(with_user=False, real_state=True, current=None)
+        self.assertIn("加入書籤", " ".join(w.value for w in at.main.warning))
+        returning = self.run_app(real_state=True, current=None)
+        self.assertNotIn("加入書籤", " ".join(w.value for w in returning.main.warning))
+
     def test_two_visitors_get_different_keys(self):
         keys = set()
         for _ in range(2):
