@@ -56,6 +56,23 @@ class LiveVersusBacktestParityTests(unittest.TestCase):
             self.assertEqual(live["score"], backtest["score"], f"seed {seed}: {live['reasons']}")
         self.assertGreater(compared, 100)  # the comparison must actually have run
 
+    def test_surge_exactly_30_days_ago_counts_the_same_at_any_time_of_day(self):
+        """Live passes a clock time, the backtest a midnight date; the window is date-based."""
+        today = pd.Timestamp("2026-12-16")
+        frame = random_frame(7, rows=60, end=today)
+        frame["Volume"] = 1_000_000.0
+        frame["Close"] = frame["Open"]
+        boundary = today - pd.Timedelta(days=30)
+        self.assertIn(boundary, frame.index)
+        frame.loc[boundary, "Volume"] = 9_000_000.0
+        frame.loc[boundary, "Close"] = frame.loc[boundary, "Open"] * 1.03
+        results = [
+            len(core.compute_technical_analysis(frame, vol_multiplier=2.0, as_of=stamp)["recent_large_buy"])
+            for stamp in (today, today + pd.Timedelta(hours=11, minutes=17), today + pd.Timedelta(hours=23, minutes=59))
+        ]
+        self.assertEqual(len(set(results)), 1, results)
+        self.assertEqual(results[0], 1)
+
     def test_backtest_recent_surge_window_is_anchored_to_the_signal_date(self):
         """A historical signal day must count surges before *it*, not before today."""
         signal_day = pd.Timestamp("2026-04-22")

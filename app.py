@@ -12,6 +12,7 @@ import core
 import forward_test
 import industry
 import institutional_history
+import realtime_quote
 import risk
 import ui_style
 
@@ -107,6 +108,59 @@ def cached_history(code: str, start: str):
         return _cached_history(code, start)
     except _NotCacheable:
         return pd.DataFrame(), None
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def _cached_quote(code: str):
+    quote = realtime_quote.fetch_quote(code)
+    if quote["status"] == "失敗":
+        raise _NotCacheable(quote["warnings"][0])  # 失敗不快取，按「重新整理報價」或下次操作就會重試
+    return quote
+
+
+def cached_quote(code: str) -> dict:
+    try:
+        return _cached_quote(code)
+    except _NotCacheable as exc:
+        return {"status": "失敗", "warnings": [str(exc)]}
+
+
+def render_live_quote(code: str, key_prefix: str) -> None:
+    """延遲報價（證交所 MIS，約 1～2 分鐘更新一次）。只用來顯示，不進入分數、回測或前向追蹤。"""
+    clean = core.norm_code(code)
+    quote = cached_quote(clean)
+    with st.container(border=True):
+        left, right = st.columns([4, 1])
+        if quote["status"] == "合格":
+            pct = quote.get("change_pct")
+            left.metric(
+                f"最新成交價（延遲報價）— {quote['price_kind']}", f"{quote['price']:.2f}",
+                f"{pct:+.2f}%（相對昨收 {quote['prev_close']:.2f}）" if pct is not None else None,
+                delta_color="inverse",
+            )
+            stamp, lag = quote["quote_time"], quote["lag_seconds"]
+            if stamp is None:
+                when = "時間不明"
+            elif quote["is_today"] and (stamp.hour, stamp.minute) >= (13, 30):
+                when = f"{stamp:%Y-%m-%d %H:%M:%S}（已收盤，這是今日最後成交價）"
+            else:
+                when = f"{stamp:%Y-%m-%d %H:%M:%S}（落後約 {lag} 秒）"
+            left.caption(
+                f"報價時間：{when}｜來源：證交所 MIS（非官方介面，約 1～2 分鐘更新一次）｜"
+                "僅供參考，選股分數與回測仍只用收盤資料"
+            )
+            for warning in quote["warnings"]:
+                left.warning(warning)
+        elif quote["status"] == "無成交":
+            left.markdown("**最新成交價：尚無成交價**")
+            left.caption("；".join(quote["warnings"]) + "｜以下仍是最近一次收盤資料")
+        else:
+            left.markdown("**最新成交價：暫時無法取得**")
+            left.caption("；".join(quote["warnings"]) + "｜以下是收盤資料，不是即時行情")
+        if right.button("🔄 重新整理報價", key=f"{key_prefix}_quote_refresh_{clean}"):
+            _cached_quote.clear()
+            realtime_quote.reset_cooldown()
+            st.rerun()
 
 
 @st.cache_data(ttl=900, show_spinner=False)
@@ -294,6 +348,7 @@ def render_stock(code: str, name: str | None, mult: float, key_prefix: str) -> b
     c2.metric("今日量 / 近月均量", f"{a['today_vol_ratio']:.2f} 倍")
     c3.metric("短期趨勢 (MA5)", a["short_trend"])
     c4.metric("中期趨勢 (MA20)", a["mid_trend"])
+    render_live_quote(code, key_prefix)
     freshness = "最新交易日資料" if a["latest_date"] == datetime.now(core.TZ).strftime("%Y-%m-%d") else "非當日資料，請勿視為即時行情"
     st.caption(f"資料來源：Yahoo Finance（{symbol}）｜資料日期：{a['latest_date']}｜資料狀態：{freshness}｜近一月放量收紅訊號：{len(a['recent_large_buy'])} 次")
 
