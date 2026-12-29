@@ -54,9 +54,14 @@ core.set_user(_uid)  # 每個工作階段各自的執行緒；之後所有最愛
 state = core.load_state()
 S = state["settings"]
 
+# 手機的側邊欄預設收起來，書籤提醒放在側邊欄會被漏看；主畫面也放一份。
+# 分頁上方的元件數量不能在操作之間改變，否則分頁會重建、跳回第一頁：
+# 所以固定保留一個位置，而且提醒在同一次瀏覽期間一直顯示。
 if _new_user:
-    # 手機的側邊欄預設收起來，書籤提醒放在側邊欄會被漏看；主畫面也放一份。
-    st.warning("**請現在就把這個網址加入書籤。** 你的最愛與設定綁在網址裡的專屬金鑰上，"
+    st.session_state["show_bookmark_notice"] = True
+_notice_slot = st.empty()
+if st.session_state.get("show_bookmark_notice"):
+    _notice_slot.warning("**請現在就把這個網址加入書籤。** 你的最愛與設定綁在網址裡的專屬金鑰上，"
                "沒有帳號密碼；換瀏覽器或網址遺失，就找不回這份清單。")
 
 
