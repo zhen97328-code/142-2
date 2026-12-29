@@ -54,6 +54,11 @@ core.set_user(_uid)  # 每個工作階段各自的執行緒；之後所有最愛
 state = core.load_state()
 S = state["settings"]
 
+if _new_user:
+    # 手機的側邊欄預設收起來，書籤提醒放在側邊欄會被漏看；主畫面也放一份。
+    st.warning("**請現在就把這個網址加入書籤。** 你的最愛與設定綁在網址裡的專屬金鑰上，"
+               "沒有帳號密碼；換瀏覽器或網址遺失，就找不回這份清單。")
+
 
 # ------------------------------------------------------------
 # 快取（避免每次操作都重抓資料）
@@ -343,11 +348,12 @@ def render_stock(code: str, name: str | None, mult: float, key_prefix: str) -> b
     chg = (a["latest_close"] / float(d["Close"].iloc[-2]) - 1) * 100 if len(d) > 1 else 0.0
 
     st.subheader(f"{name} ({symbol})" if name else symbol)
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("最新收盤", f"{a['latest_close']:.2f}", f"{chg:+.2f}%", delta_color="inverse")
-    c2.metric("今日量 / 近月均量", f"{a['today_vol_ratio']:.2f} 倍")
-    c3.metric("短期趨勢 (MA5)", a["short_trend"])
-    c4.metric("中期趨勢 (MA20)", a["mid_trend"])
+    with st.container(key=f"{key_prefix}_kpi_price"):
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("最新收盤", f"{a['latest_close']:.2f}", f"{chg:+.2f}%", delta_color="inverse")
+        c2.metric("今日量 / 近月均量", f"{a['today_vol_ratio']:.2f} 倍")
+        c3.metric("短期趨勢 (MA5)", a["short_trend"])
+        c4.metric("中期趨勢 (MA20)", a["mid_trend"])
     render_live_quote(code, key_prefix)
     freshness = "最新交易日資料" if a["latest_date"] == datetime.now(core.TZ).strftime("%Y-%m-%d") else "非當日資料，請勿視為即時行情"
     st.caption(f"資料來源：Yahoo Finance（{symbol}）｜資料日期：{a['latest_date']}｜資料狀態：{freshness}｜近一月放量收紅訊號：{len(a['recent_large_buy'])} 次")
@@ -432,12 +438,13 @@ def render_stock(code: str, name: str | None, mult: float, key_prefix: str) -> b
         st.info("歷史資料不足 21 個交易日，無法計算波動度。")
     else:
         level = risk.risk_level(rm["vol20"])
-        c1, c2, c3, c4 = st.columns(4)
-        c1.metric("波動等級（近 20 日）", level, f"日波動 {rm['vol20'] * 100:.2f}%", delta_color="off")
-        c2.metric("ATR（14 日）", f"{rm['atr14']:.2f}" if rm["atr14"] is not None else "—",
-                  f"{rm['atr_pct'] * 100:.2f}% 股價" if rm["atr_pct"] is not None else None, delta_color="off")
-        c3.metric("近 60 日最大單日跌幅", f"{rm['worst_1d'] * 100:.1f}%")
-        c4.metric("近 60 日最大跳空", f"{rm['worst_gap'] * 100:.1f}%")
+        with st.container(key=f"{key_prefix}_kpi_risk"):
+            c1, c2, c3, c4 = st.columns(4)
+            c1.metric("波動等級（近 20 日）", level, f"日波動 {rm['vol20'] * 100:.2f}%", delta_color="off")
+            c2.metric("ATR（14 日）", f"{rm['atr14']:.2f}" if rm["atr14"] is not None else "—",
+                      f"{rm['atr_pct'] * 100:.2f}% 股價" if rm["atr_pct"] is not None else None, delta_color="off")
+            c3.metric("近 60 日最大單日跌幅", f"{rm['worst_1d'] * 100:.1f}%")
+            c4.metric("近 60 日最大跳空", f"{rm['worst_gap'] * 100:.1f}%")
         stop = risk.atr_stop(a["latest_close"], rm["atr14"], atr_multiple)
         if stop is None:
             st.caption("無法算出 ATR 停損。")
@@ -574,6 +581,8 @@ SCAN_FIRST_COLUMNS = ["代號", "名稱", "產業", "收盤", "漲跌%", "分數
 
 
 SCAN_COLUMN_CONFIG = {  # 長文字欄位限制寬度，避免把分數明細擠到畫面外
+    "代號": st.column_config.TextColumn("代號", width="small", pinned=True),  # 手機左右滑動時代號、名稱不會跑掉
+    "名稱": st.column_config.TextColumn("名稱", width="small", pinned=True),
     "訊號": st.column_config.TextColumn("訊號", width="medium"),
     "分數明細": st.column_config.TextColumn("分數明細", width="medium"),
     "品質提醒": st.column_config.TextColumn("品質提醒", width="medium"),
