@@ -843,6 +843,24 @@ class PerUserTests(unittest.TestCase):
         self.assertIsNotNone(core.user_id_from_token(key))
         self.assertIn("加入書籤", self.sidebar_text(at))
 
+    def test_new_visitor_also_sees_the_bookmark_notice_in_the_main_area(self):
+        """手機的側邊欄預設收起來，所以提醒不能只放在側邊欄。"""
+        at = self.run_app(with_user=False, real_state=True, current=None)
+        self.assertIn("加入書籤", " ".join(w.value for w in at.main.warning))
+        returning = self.run_app(real_state=True, current=None)
+        self.assertNotIn("加入書籤", " ".join(w.value for w in returning.main.warning))
+
+    def test_bookmark_notice_stays_after_an_interaction_so_tabs_are_not_rebuilt(self):
+        """提醒在第二次執行時消失，會讓分頁重建並跳回第一頁（新使用者按掃描像沒反應）。"""
+        at = self.run_app(with_user=False, real_state=True, current=None)
+        before = [type(n).__name__ for n in at.main.children.values()]
+        self.button(at, "🚀 立即掃描").click()
+        with patch.object(core, "get_candidate_pool", return_value=[]):
+            at.run()
+        self.assertFalse(at.exception)
+        self.assertIn("加入書籤", " ".join(w.value for w in at.main.warning))
+        self.assertEqual([type(n).__name__ for n in at.main.children.values()][:len(before)], before)
+
     def test_two_visitors_get_different_keys(self):
         keys = set()
         for _ in range(2):

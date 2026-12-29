@@ -12,6 +12,14 @@ CSS = """
 .block-container { padding-top: 2.2rem; padding-bottom: 3rem; max-width: 1240px; }
 [data-testid="stDeployButton"], footer { display: none !important; }
 
+/* 手機：四格數字卡片排成 2x2，不要每張佔一整排（只作用在 kpi 容器，不影響表單與報價區的欄位） */
+@media (max-width: 640px) {
+  [class*="st-key-"][class*="_kpi_"] [data-testid="stHorizontalBlock"] { flex-wrap: wrap; gap: .5rem; }
+  [class*="st-key-"][class*="_kpi_"] [data-testid="stColumn"] {
+    flex: 1 1 calc(50% - .5rem) !important; min-width: calc(50% - .5rem) !important; width: calc(50% - .5rem) !important;
+  }
+}
+
 /* 標題橫幅 */
 .hero {
   background: linear-gradient(135deg, #0f2a52 0%, #1b4585 60%, #2a62ad 100%);
