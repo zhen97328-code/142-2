@@ -22,7 +22,17 @@ def main() -> int:
         print(f"{code!r}: {shown}")
         good += q["status"] == "合格"
     print(f"\nRESULT: {good}/{len(CODES)} returned a valid price (9999 and 2330|x are expected to fail)")
-    return 0 if good >= 2 else 1
+
+    # 我的最愛用的批次查詢：超過 BATCH_SIZE 會分批；上市、上櫃混在同一請求
+    many = ["2330", "2317", "2454", "2059", "6488", "3105", "8299", "2603", "2881", "2882", "1101", "1301",
+            "2002", "2303", "2308", "2382", "2412", "3008", "3711", "5483", "6669", "2357", "9999"]
+    batch = rq.fetch_quotes(many)
+    status = {}
+    for code, q in batch.items():
+        status.setdefault(q["status"], []).append(code)
+    print(f"BATCH {len(many)} codes (chunks of {rq.BATCH_SIZE}): "
+          + ", ".join(f"{k}={len(v)} {v if k != '合格' else ''}" for k, v in status.items()))
+    return 0 if good >= 2 and len(status.get("合格", [])) >= len(many) - 3 else 1
 
 
 if __name__ == "__main__":
