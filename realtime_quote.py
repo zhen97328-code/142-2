@@ -30,6 +30,7 @@ TIMEOUT_SECONDS = 6
 ATTEMPTS = 2
 # 失敗後的冷卻時間：我的最愛一次顯示很多檔時，服務掛掉也不會讓每一檔都等逾時。
 COOLDOWN_SECONDS = 45
+BATCH_SIZE = 20  # 一次請求最多帶幾檔
 
 _lock = threading.Lock()
 _last_failure_at: float | None = None
@@ -114,48 +115,82 @@ def parse_quote(payload, code: str, now: datetime | None = None) -> dict:
     return result
 
 
-def fetch_quote(code: str, session=None, now_fn=time.time, now: datetime | None = None) -> dict:
-    """查一檔股票。永遠不拋例外；失敗回傳 status="失敗" 與原因。"""
-    global _last_failure_at
+def _clean_code(code) -> str | None:
     code = (code or "").strip().upper()
     if code.endswith((".TW", ".TWO")):
         code = code.split(".")[0]
-    if not CODE_RE.match(code):
-        return _failed("股票代號格式不正確")
+    return code if CODE_RE.match(code) else None
 
+
+def _cooling(now_fn) -> bool:
     with _lock:
-        cooling = _last_failure_at is not None and now_fn() - _last_failure_at < COOLDOWN_SECONDS
-    if cooling:
-        return _failed("即時報價服務剛失敗過，稍後自動重試")
+        return _last_failure_at is not None and now_fn() - _last_failure_at < COOLDOWN_SECONDS
 
+
+def _mark(failed_at: float | None) -> None:
+    global _last_failure_at
+    with _lock:
+        _last_failure_at = failed_at
+
+
+def _get_payload(codes, session, now_fn):
+    """一次請求查多檔（上市與上櫃代號都帶上）。回傳 (payload, None) 或 (None, 失敗原因)。"""
     http = session or requests
+    channels = "|".join(f"tse_{c}.tw|otc_{c}.tw" for c in codes)
     reason = "未知錯誤"
     for _ in range(ATTEMPTS):
         try:
             resp = http.get(
                 API_URL,
-                params={"ex_ch": f"tse_{code}.tw|otc_{code}.tw", "json": "1", "delay": "0",
-                        "_": int(now_fn() * 1000)},
+                params={"ex_ch": channels, "json": "1", "delay": "0", "_": int(now_fn() * 1000)},
                 headers=HEADERS, timeout=TIMEOUT_SECONDS,
             )
             if resp.status_code != 200:
                 reason = f"證交所回應 HTTP {resp.status_code}"
                 continue
-            result = parse_quote(resp.json(), code, now)
+            payload = resp.json()
         except Exception as exc:  # noqa: BLE001 - 網路、JSON 解析等任何失敗都要退回收盤資料
             reason = f"{type(exc).__name__}"
             continue
-        if result["status"] != "失敗":
-            with _lock:
-                _last_failure_at = None
-            return result
-        reason = result["warnings"][0]
-        if "查無" in reason:  # 確定性的結果，不必重試也不算服務故障
-            return result
-    logger.warning("MIS 報價取得失敗（%s）：%s", code, reason)
-    with _lock:
-        _last_failure_at = now_fn()
-    return _failed(reason)
+        if not isinstance(payload, dict):
+            reason = "證交所回應格式不是預期的 JSON 物件"
+        elif payload.get("rtcode") not in (None, "0000"):
+            reason = f"證交所回應異常：{payload.get('rtmessage') or payload.get('rtcode')}"
+        else:
+            return payload, None
+    logger.warning("MIS 報價取得失敗（%d 檔）：%s", len(codes), reason)
+    return None, reason
+
+
+def fetch_quotes(codes, session=None, now_fn=time.time, now: datetime | None = None) -> dict:
+    """查多檔股票，回傳 {呼叫端給的代號: 報價}。永遠不拋例外。"""
+    results: dict = {}
+    wanted: dict[str, list] = {}
+    for original in codes:
+        clean = _clean_code(original)
+        if clean is None:
+            results[original] = _failed("股票代號格式不正確")
+        else:
+            wanted.setdefault(clean, []).append(original)
+
+    pending = list(wanted)
+    for start in range(0, len(pending), BATCH_SIZE):
+        batch = pending[start:start + BATCH_SIZE]
+        if _cooling(now_fn):
+            payload, reason = None, "即時報價服務剛失敗過，稍後自動重試"
+        else:
+            payload, reason = _get_payload(batch, session, now_fn)
+            _mark(now_fn() if payload is None else None)
+        for clean in batch:
+            quote = _failed(reason) if payload is None else parse_quote(payload, clean, now)
+            for original in wanted[clean]:
+                results[original] = quote
+    return results
+
+
+def fetch_quote(code: str, session=None, now_fn=time.time, now: datetime | None = None) -> dict:
+    """查一檔股票。永遠不拋例外；失敗回傳 status="失敗" 與原因。"""
+    return fetch_quotes([code], session=session, now_fn=now_fn, now=now)[code]
 
 
 def reset_cooldown() -> None:

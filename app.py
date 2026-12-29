@@ -128,6 +128,21 @@ def _cached_quote(code: str):
     return quote
 
 
+@st.cache_data(ttl=30, show_spinner=False)
+def _cached_quotes(codes: tuple):
+    quotes = realtime_quote.fetch_quotes(codes)
+    if quotes and all(q["status"] == "失敗" for q in quotes.values()):
+        raise _NotCacheable(next(iter(quotes.values()))["warnings"][0])
+    return quotes
+
+
+def cached_quotes(codes: tuple) -> dict:
+    try:
+        return _cached_quotes(codes)
+    except _NotCacheable as exc:
+        return {c: {"status": "失敗", "warnings": [str(exc)]} for c in codes}
+
+
 def cached_quote(code: str) -> dict:
     try:
         return _cached_quote(code)
@@ -169,6 +184,7 @@ def render_live_quote(code: str, key_prefix: str) -> None:
             left.caption("；".join(quote["warnings"]) + "｜以下是收盤資料，不是即時行情")
         if right.button("🔄 重新整理報價", key=f"{key_prefix}_quote_refresh_{clean}"):
             _cached_quote.clear()
+            _cached_quotes.clear()
             realtime_quote.reset_cooldown()
             st.rerun()
 
@@ -214,10 +230,11 @@ with st.sidebar:
         index=core.POOL_OPTIONS.index(S["pool"]) if S["pool"] in core.POOL_OPTIONS else 2,
     )
     top_n = st.slider("成交值前 N 名", 10, 200, int(S["top_n"]), step=10)
-    min_score = st.slider("最低分數（達標才推播）", 1, 8, int(S["min_score"]))
+    min_score = st.slider("最低分數（達標門檻）", 1, 8, int(S["min_score"]))
     multiplier = st.number_input("爆量倍數", 0.5, 20.0, float(S["multiplier"]), step=0.1)
-    interval = st.slider("常駐模式：盤中掃描間隔（分）", 10, 120, int(S["interval"]), step=5)
-    tg_chat = st.text_input("Telegram Chat ID", value=S.get("tg_chat", ""))
+    with st.expander("推播設定（自動推播目前未啟用）"):
+        interval = st.slider("常駐模式：盤中掃描間隔（分）", 10, 120, int(S["interval"]), step=5)
+        tg_chat = st.text_input("Telegram Chat ID", value=S.get("tg_chat", ""))
 
     st.subheader("🔎 結果篩選")
     st.caption("只用可查證的事實縮小範圍，不會改變分數。")
@@ -622,6 +639,54 @@ def _scan_rename(df: pd.DataFrame) -> pd.DataFrame:
     )
 
 
+def pick_row(shown: pd.DataFrame, key: str, **kwargs) -> str | None:
+    """可點選一列的表格，回傳被選到那列的代號。key 帶上代號清單，內容一變就清掉舊的選取。"""
+    codes = [str(c) for c in shown["代號"]]
+    event = st.dataframe(
+        shown, hide_index=True, key=f"{key}_{abs(hash(tuple(codes)))}",
+        on_select="rerun", selection_mode="single-row", **kwargs,
+    )
+    rows = event.selection.rows if event else []
+    return codes[rows[0]] if rows and 0 <= rows[0] < len(codes) else None
+
+
+def scan_result_table(df: pd.DataFrame, multiplier: float) -> None:
+    """掃描結果：點一列就在下方顯示那一檔的完整分析，不用自己記代號再去查。"""
+    st.caption("👆 點一列最左邊的方框，下方就會顯示那一檔的圖表與分析。")
+    code = pick_row(scan_table(df), "scan_pick", column_config=SCAN_COLUMN_CONFIG)
+    if code:
+        name = str(df.loc[df["code"] == code, "name"].iloc[0])
+        with st.container(border=True):
+            if render_stock(code, name, multiplier, "scan"):
+                favourite_button(code, name, "scan")
+
+
+def favourite_button(code: str, name: str | None, key_prefix: str) -> None:
+    if any(w["code"] == core.norm_code(code) for w in core.load_state()["watchlist"]):
+        st.success("⭐ 已在我的最愛")
+    elif st.button("⭐ 加入我的最愛", key=f"{key_prefix}_add_favourite"):
+        core.add_favorite(code, name)
+        st.rerun()
+
+
+def favourites_overview(fav: list) -> pd.DataFrame:
+    """我的最愛一覽：代號、名稱、延遲報價。抓不到就寫「—」，不補 0 也不拿舊價充數。"""
+    quotes = cached_quotes(tuple(w["code"] for w in fav))
+    rows = []
+    for w in fav:
+        q = quotes.get(w["code"]) or {"status": "失敗"}
+        ok = q["status"] == "合格"
+        stamp = q.get("quote_time") if ok else None
+        rows.append({
+            "代號": w["code"],
+            "名稱": w["name"],
+            "最新成交價": f"{q['price']:.2f}" if ok else "—",
+            "漲跌%": f"{q['change_pct']:+.2f}%" if ok and q.get("change_pct") is not None else "—",
+            "報價時間": (stamp.strftime("%H:%M:%S" if q.get("is_today") else "%m/%d %H:%M") if stamp else "—"),
+        })
+    return pd.DataFrame(rows)
+
+
 # ------------------------------------------------------------
 # 分頁
 # ------------------------------------------------------------
@@ -656,12 +721,7 @@ with tab_query:
     if cur:
         code, name = cur
         if render_stock(code, name, multiplier, "query"):
-            in_fav = any(w["code"] == core.norm_code(code) for w in core.load_state()["watchlist"])
-            if in_fav:
-                st.success("⭐ 已在我的最愛")
-            elif st.button("⭐ 加入我的最愛"):
-                core.add_favorite(code, name)
-                st.rerun()
+            favourite_button(code, name, "query")
 
 # ---------- 我的最愛 ----------
 with tab_fav:
@@ -688,17 +748,27 @@ with tab_fav:
         names = {w["code"]: w["name"] for w in fav}
         fmt = lambda c: f"{names[c]}（{c}）"
 
+        overview = favourites_overview(fav)
+        picked = pick_row(overview, "fav_pick")
+        if (overview["最新成交價"] == "—").all():
+            st.caption("即時報價暫時無法取得；下方個股分析仍可看收盤資料。")
+        else:
+            st.caption("延遲報價（證交所 MIS，約 1～2 分鐘更新一次）。點一列可在下方查看該股分析。")
+        # 只在「剛點了另一列」時帶動下拉選單，之後手動改下拉選單不會被舊的點選蓋回去
+        if picked != st.session_state.get("fav_last_pick"):
+            st.session_state["fav_last_pick"] = picked
+            if picked in names:
+                st.session_state["fav_view"] = picked
+        if st.session_state.get("fav_view") not in names:
+            st.session_state.pop("fav_view", None)
+
         left, right = st.columns([1, 1])
         with left:
-            st.dataframe(
-                pd.DataFrame(fav).rename(columns={"code": "代號", "name": "名稱"}),
-                hide_index=True,
-            )
-        with right:
             to_remove = st.multiselect("移除", list(names), format_func=fmt)
             if st.button("🗑️ 移除所選") and to_remove:
                 core.remove_favorites(to_remove)
                 st.rerun()
+        with right:
             if st.button("📊 快速總覽（掃描所有最愛）"):
                 with st.spinner("掃描中…"):
                     ov = core.scan_pool([(w["code"], w["name"]) for w in fav], multiplier)
@@ -708,7 +778,7 @@ with tab_fav:
                     st.dataframe(scan_table(ov), hide_index=True, column_config=SCAN_COLUMN_CONFIG)
 
         st.divider()
-        view = st.selectbox("查看個股分析", list(names), format_func=fmt)
+        view = st.selectbox("查看個股分析", list(names), format_func=fmt, key="fav_view")
         render_stock(view, names[view], multiplier, "fav")
 
 # ---------- 潛力股掃描 ----------
@@ -734,8 +804,12 @@ with tab_scan:
         if not items:
             st.warning("掃描範圍內沒有股票（最愛清單是空的？）")
         else:
-            with st.spinner(f"掃描 {len(items)} 檔中，請稍候…"):
-                df_scan = core.scan_pool(items, multiplier)
+            bar = st.progress(0.0, text=f"掃描 {len(items)} 檔中，請稍候…")
+            df_scan = core.scan_pool(
+                items, multiplier,
+                progress=lambda done, total: bar.progress(done / total, text=f"掃描中 {done}/{total} 檔…"),
+            )
+            bar.empty()
             st.session_state["scan_df"] = df_scan
             st.session_state["scan_time"] = datetime.now(core.TZ).strftime("%m/%d %H:%M")
             st.session_state["scan_push"] = None
@@ -806,9 +880,9 @@ with tab_scan:
                 )
             if hit.empty:
                 st.info("沒有股票達標，以下顯示分數最高的 10 檔")
-                st.dataframe(scan_table(df_scan.head(10)), hide_index=True, column_config=SCAN_COLUMN_CONFIG)
+                scan_result_table(df_scan.head(10), multiplier)
             else:
-                st.dataframe(scan_table(hit), hide_index=True, column_config=SCAN_COLUMN_CONFIG)
+                scan_result_table(hit, multiplier)
             if not hit.empty:
                 render_risk_panel(hit, imap, imap_messages)
             if st.session_state.get("scan_push"):

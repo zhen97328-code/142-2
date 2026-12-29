@@ -102,7 +102,7 @@ class AppSmokeTests(unittest.TestCase):
         patch.object(forward_test, "now_taipei", return_value=day.replace(hour=hour, minute=minute)).start()
 
     def run_app(self, codes=("2330",), current=("2330", "股票2330"), before=None,
-                history=None, snapshot=None, extra_patches=(), history_fn=None, with_user=True, token=None, real_state=False, quote_fn=None):
+                history=None, snapshot=None, extra_patches=(), history_fn=None, with_user=True, token=None, real_state=False, quote_fn=None, quotes_fn=None):
         patches = [
             *([] if real_state else [patch.object(core, "load_state", side_effect=fake_state(codes))]),
             (patch.object(core, "fetch_tw_stock_df", side_effect=history_fn) if history_fn else
@@ -110,6 +110,8 @@ class AppSmokeTests(unittest.TestCase):
                           return_value=history if history is not None else (prices(), "2330.TW"))),
             patch.object(core, "fetch_and_summarize_news", return_value=NEWS),
             patch.object(realtime_quote, "fetch_quote", side_effect=quote_fn or (lambda code: dict(QUOTE_OK))),
+            patch.object(realtime_quote, "fetch_quotes",
+                         side_effect=quotes_fn or (lambda codes: {c: {**QUOTE_OK, "code": c} for c in codes})),
             patch.object(core.institutional, "fetch_institutional_snapshot",
                          return_value=snapshot or INSTITUTIONAL_OK),
             patch.object(institutional_history, "fetch_institutional_trend", return_value=TREND_OK),
@@ -160,6 +162,69 @@ class AppSmokeTests(unittest.TestCase):
         at = self.run_app(codes=(), current=None)
         self.assertHealthy(at)
         self.assertEqual(len(at.tabs), 5)
+
+    # ---- 好用度：點表格看分析、最愛報價一覽 ----------------------------------
+    @staticmethod
+    def table(at, prefix):
+        return next(d for d in at.dataframe if str(d.key or "").startswith(prefix))
+
+    def select_row(self, at, prefix, row):
+        at.session_state[self.table(at, prefix).key] = {"selection": {"rows": [row], "columns": []}}
+        at.run()
+
+    def test_picking_a_scan_result_shows_that_stock_below(self):
+        at = self.scan_once()
+        self.assertHealthy(at)
+        opened = lambda: [s.value for s in at.subheader if s.value.startswith("台積電")]
+        self.assertEqual(opened(), [])  # 沒點之前不展開（最愛分頁顯示的是「股票2330」，不算）
+        self.select_row(at, "scan_pick", 0)
+        self.assertHealthy(at)
+        self.assertEqual(opened(), ["台積電 (2330.TW)"])
+
+    def test_scan_detail_can_be_added_to_favourites(self):
+        added = []
+        at = self.scan_once(extra=[patch.object(core, "add_favorite", side_effect=lambda c, n=None: added.append(c)),
+                                   patch.object(core, "load_state", side_effect=fake_state(()))])
+        self.select_row(at, "scan_pick", 0)
+        next(b for b in at.button if b.key == "scan_add_favourite").click().run()
+        self.assertHealthy(at)
+        self.assertEqual(added, ["2330"])
+
+    def test_favourites_overview_shows_delayed_prices(self):
+        at = self.run_app(codes=("2330", "2317"), current=None)
+        self.assertHealthy(at)
+        frame = self.table(at, "fav_pick").value
+        self.assertEqual(list(frame["代號"]), ["2330", "2317"])
+        self.assertEqual(list(frame["最新成交價"]), ["1985.00", "1985.00"])
+        self.assertEqual(list(frame["漲跌%"]), ["-0.75%", "-0.75%"])
+
+    def test_favourites_overview_never_invents_a_price(self):
+        down = lambda codes: {c: {"status": "失敗", "warnings": ["HTTP 503"]} for c in codes}
+        at = self.run_app(codes=("2330",), current=None, quotes_fn=down)
+        self.assertHealthy(at)
+        frame = self.table(at, "fav_pick").value
+        self.assertEqual(list(frame["最新成交價"]), ["—"])
+        self.assertEqual(list(frame["漲跌%"]), ["—"])
+        self.assertTrue(any("暫時無法取得" in c.value for c in at.caption))
+
+    def test_picking_a_favourite_row_opens_it_and_the_dropdown_still_wins_afterwards(self):
+        at = self.run_app(codes=("2330", "2317"), current=None)
+        view = lambda: next(s for s in at.selectbox if s.label == "查看個股分析")
+        self.select_row(at, "fav_pick", 1)
+        self.assertHealthy(at)
+        self.assertEqual(view().value, "2317")
+        view().set_value("2330").run()   # 之後手動改下拉選單，不會被舊的點選蓋回去
+        self.assertHealthy(at)
+        self.assertEqual(view().value, "2330")
+
+    def test_removing_the_viewed_favourite_does_not_crash(self):
+        state = {"codes": ["2330", "2317"]}
+        at = self.run_app(codes=(), current=None, extra_patches=[
+            patch.object(core, "load_state", side_effect=lambda: fake_state(state["codes"])())])
+        next(s for s in at.selectbox if s.label == "查看個股分析").set_value("2317").run()
+        state["codes"] = ["2330"]
+        at.run()
+        self.assertHealthy(at)
 
     # ---- 最新成交價（延遲報價） ---------------------------------------------
     def quote_text(self, at):

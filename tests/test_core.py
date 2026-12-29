@@ -85,6 +85,15 @@ class ScanDiagnosticsTests(unittest.TestCase):
         )
 
 
+    def test_scan_pool_reports_progress_up_to_the_total(self):
+        from unittest.mock import patch
+
+        seen = []
+        with patch.object(core, "score_stock", return_value=None):
+            core.scan_pool([("1", "a"), ("2", "b"), ("3", "c")], 2.0, progress=lambda d, t: seen.append((d, t)))
+        self.assertEqual(seen, [(1, 3), (2, 3), (3, 3)])
+
+
 class PriceHistoryQualityTests(unittest.TestCase):
     def test_valid_history_returns_quality_metadata(self):
         data = sample_prices()

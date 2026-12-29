@@ -1365,8 +1365,11 @@ def describe_scan_filters(filters: dict) -> str:
     return "、".join(parts)
 
 
-def scan_pool(pool, multiplier: float, workers: int = 6) -> pd.DataFrame:
-    """掃描候選清單，並在 DataFrame.attrs 保留成功/排除/錯誤數量供 UI 揭露。"""
+def scan_pool(pool, multiplier: float, workers: int = 6, progress=None) -> pd.DataFrame:
+    """掃描候選清單，並在 DataFrame.attrs 保留成功/排除/錯誤數量供 UI 揭露。
+
+    progress(done, total)：選用，每完成一檔呼叫一次（在呼叫端的執行緒）。
+    """
     def work(item):
         code, name = item
         try:
@@ -1377,7 +1380,11 @@ def scan_pool(pool, multiplier: float, workers: int = 6) -> pd.DataFrame:
             return None, "error"
 
     with ThreadPoolExecutor(max_workers=workers) as executor:
-        outcomes = list(executor.map(work, pool))
+        outcomes = []
+        for outcome in executor.map(work, pool):
+            outcomes.append(outcome)
+            if progress:
+                progress(len(outcomes), len(pool))
 
     results = [result for result, status in outcomes if result is not None]
     stats = {

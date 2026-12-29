@@ -149,5 +149,42 @@ class FetchTests(unittest.TestCase):
         self.assertEqual(rq.fetch_quote("2330", session=good, now=NOW)["status"], "合格")  # 沒有觸發冷卻
 
 
+class BatchTests(unittest.TestCase):
+    def setUp(self):
+        rq.reset_cooldown()
+        self.addCleanup(rq.reset_cooldown)
+
+    def test_many_codes_go_in_one_request(self):
+        other = {**RAW_2330, "c": "2317", "n": "鴻海"}
+        http = FakeHttp(FakeResponse(payload(RAW_2330, other)))
+        got = rq.fetch_quotes(["2330", "2317"], session=http, now=NOW)
+        self.assertEqual(len(http.calls), 1)
+        self.assertEqual({c: q["status"] for c, q in got.items()}, {"2330": "合格", "2317": "合格"})
+        self.assertEqual(got["2317"]["name"], "鴻海")
+
+    def test_long_lists_are_split_into_batches(self):
+        codes = [str(1000 + i) for i in range(rq.BATCH_SIZE * 2 + 1)]
+        http = FakeHttp(FakeResponse(payload()))
+        got = rq.fetch_quotes(codes, session=http, now=NOW)
+        self.assertEqual(len(http.calls), 3)
+        self.assertEqual(len(got), len(codes))
+        self.assertTrue(all(q["status"] == "失敗" for q in got.values()))  # 查無不算服務故障
+
+    def test_missing_and_malformed_codes_do_not_spoil_the_rest(self):
+        http = FakeHttp(FakeResponse(payload(RAW_2330)))
+        got = rq.fetch_quotes(["2330", "9999", "bad|x"], session=http, now=NOW)
+        self.assertEqual(got["2330"]["status"], "合格")
+        self.assertIn("查無", got["9999"]["warnings"][0])
+        self.assertEqual(got["bad|x"]["status"], "失敗")
+        self.assertNotIn("bad", http.calls[0][1]["params"]["ex_ch"])
+
+    def test_outage_stops_after_the_first_batch(self):
+        codes = [str(1000 + i) for i in range(rq.BATCH_SIZE * 3)]
+        http = FakeHttp(RuntimeError("down"))
+        got = rq.fetch_quotes(codes, session=http, now=NOW, now_fn=lambda: 1000.0)
+        self.assertEqual(len(http.calls), rq.ATTEMPTS)  # 冷卻中，後面的批次不再等逾時
+        self.assertTrue(all(q["status"] == "失敗" for q in got.values()))
+
+
 if __name__ == "__main__":
     unittest.main()
